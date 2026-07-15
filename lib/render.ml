@@ -572,12 +572,16 @@ let draw_prank_setup ~players ~me ~path_input ~uploading_pct ~my_size_mb =
         draw_button ~scale:Theme.scale_small Secondary { b with blabel = label }
       end)
     players;
-  (* fallback path input; the action button opens the system file picker *)
+  (* fallback path/link input; the action button opens the system file picker *)
   outlined_round_rect ~fill:paper ~outline:ink ~t:2 60 130 (Theme.screen_w - 120) 56 12;
   text (if path_input = "" then ink_soft else ink) ~scale:Theme.scale_small 84 148
     (if path_input = ""
-     then "UPLOAD YOURS OPENS A FILE PICKER. NO PICKER? TYPE A PATH HERE, THEN ENTER"
-     else path_input);
+     then "UPLOAD YOURS PICKS A FILE ON THIS MACHINE. REMOTE? TYPE A VIDEO LINK HERE, THEN ENTER"
+     else begin
+       (* long URLs: show the tail, that's where the filename lives *)
+       let n = String.length path_input in
+       if n > 88 then "..." ^ String.sub path_input (n - 85) 85 else path_input
+     end);
   (match uploading_pct with
   | Some pct -> text ink_soft ~scale:Theme.scale_small 84 100 (Printf.sprintf "SENDING... %d%%" pct)
   | None -> ());

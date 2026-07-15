@@ -360,10 +360,18 @@ let drain_network () =
 
 (* ---------------- prank upload ---------------- *)
 
-let begin_upload path =
-  match Prank.validate path with
+let begin_upload path_or_url =
+  (* http(s) links are fetched server-side first (browser-hosted players have
+     no way to drop files on this machine), then treated like a picked file *)
+  let resolved =
+    if Prank.is_url path_or_url then Prank.fetch_url path_or_url else Ok path_or_url
+  in
+  let checked =
+    Result.bind resolved (fun path -> Result.map (fun _size -> path) (Prank.validate path))
+  in
+  match checked with
   | Error reason -> toast ~error:true (Printf.sprintf "UPLOAD FAILED - %s" reason)
-  | Ok _size ->
+  | Ok path ->
     let bytes = Prank.read_file path in
     let fname = String.uppercase_ascii (Filename.basename path) in
     (match m.conn with
@@ -384,12 +392,15 @@ let begin_upload path =
 
 (* [upper]: names/codes are stored uppercase; file paths must keep their real
    case (the font uppercases at draw time anyway). *)
-let text_input_key ?(upper = true) c ~(target : string) ~max_len =
+let text_input_key ?(upper = true) ?(extra = "") c ~(target : string) ~max_len =
+  let add ch =
+    if String.length target >= max_len then target else target ^ String.make 1 ch
+  in
   match c with
   | '\b' | '\127' -> if target = "" then target else String.sub target 0 (String.length target - 1)
   | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '_' | '.' | '/' | ' ' ->
-    if String.length target >= max_len then target
-    else target ^ String.make 1 (if upper then Char.uppercase_ascii c else c)
+    add (if upper then Char.uppercase_ascii c else c)
+  | _ when String.contains extra c -> add c
   | _ -> target
 
 let handle_title_key c =
@@ -469,7 +480,7 @@ let handle_prank_click pos =
             | Some path -> begin_upload path
             | None ->
               if Prank.has_picker () then toast "NO FILE PICKED - KEEPING THINGS AS THEY WERE"
-              else toast "NO FILE DIALOG ON THIS MACHINE - TYPE A PATH BELOW, THEN ENTER")
+              else toast "NO FILE DIALOG ON THIS MACHINE - TYPE A PATH OR LINK BELOW, THEN ENTER")
       m.players
 
 let request_rematch ~harder =
@@ -815,7 +826,10 @@ let handle_key c =
         m.prank_input <- ""
       end
     end
-    else m.prank_input <- text_input_key ~upper:false c ~target:m.prank_input ~max_len:80
+    else
+      (* extra chars cover http(s) links: scheme, query strings, escapes *)
+      m.prank_input <-
+        text_input_key ~upper:false ~extra:":?=&%~+#@!,;()" c ~target:m.prank_input ~max_len:300
   | Game_state.Playing when c = '\027' ->
     toast "YOU CAN'T PAUSE CO-OP - DON'T DIE"
   | _ -> ()

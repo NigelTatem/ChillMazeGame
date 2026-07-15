@@ -76,6 +76,47 @@ let choose_file () =
 let has_picker () =
   command_exists "zenity" || command_exists "kdialog" || command_exists "osascript"
 
+(* ---- remote videos (players joining through the browser can't put files on
+   this machine, so the path box also takes a direct http(s) video link) ---- *)
+
+let is_url s =
+  let has_prefix p =
+    String.length s >= String.length p
+    && String.lowercase_ascii (String.sub s 0 (String.length p)) = p
+  in
+  has_prefix "http://" || has_prefix "https://"
+
+(* Filename from a URL: path basename with the query string dropped, squeezed
+   to filesystem-safe chars (it ends up in on-disk paths on every client). *)
+let url_filename url =
+  let no_query =
+    match String.index_opt url '?' with Some i -> String.sub url 0 i | None -> url
+  in
+  let safe =
+    String.map
+      (fun c -> match c with 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '.' | '-' | '_' -> c | _ -> '_')
+      (Filename.basename no_query)
+  in
+  if safe = "" then "linked_video" else safe
+
+(* Download [url] into the work dir and hand back the local path; the caller
+   runs [validate] on the result like any picked file. Blocking is fine — like
+   the picker, it's only ever called from the lobby. *)
+let fetch_url url =
+  if not (command_exists "curl") then Error "NO CURL ON THIS MACHINE"
+  else begin
+    let dest = Filename.concat (Lazy.force work_dir) ("dl-" ^ url_filename url) in
+    let cmd =
+      Printf.sprintf "curl -fsSL --max-time 30 --max-filesize %d -o %s %s 2>/dev/null" max_bytes
+        (Filename.quote dest) (Filename.quote url)
+    in
+    if Sys.command cmd = 0 && Sys.file_exists dest then Ok dest
+    else begin
+      (try Sys.remove dest with Sys_error _ -> ());
+      Error "COULDN'T FETCH THAT LINK"
+    end
+  end
+
 (* Size of [owner]'s stored video in MB, for the prank-setup row label. *)
 let size_mb (store : (int, stored) Hashtbl.t) owner =
   match Hashtbl.find_opt store owner with
