@@ -23,7 +23,7 @@ let () =
   done;
   let msgs : Protocol.msg list =
     [ Hello { name = "AVA"; ver = Protocol.version };
-      Welcome { player_id = 2; room_code = "KIWI-42" };
+      Welcome { player_id = 2 };
       Reject { reason = "ROOM FULL (4/4) - SORRY!" };
       Lobby_state
         { players =

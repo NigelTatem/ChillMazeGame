@@ -51,16 +51,3 @@ let scale_title = 5
 let scale_label = 3
 let scale_small = 2
 
-(* Room codes: WORD-2digits from a 64-word fruit/animal list. *)
-let code_words =
-  [| "KIWI"; "MANGO"; "PLUM"; "PEACH"; "GRAPE"; "LEMON"; "MELON"; "BERRY";
-     "APPLE"; "PEAR"; "FIG"; "DATE"; "GUAVA"; "PAPAYA"; "LYCHEE"; "OLIVE";
-     "CHERRY"; "BANANA"; "LIME"; "YUZU"; "PANDA"; "OTTER"; "KOALA"; "GECKO";
-     "LEMUR"; "TAPIR"; "DINGO"; "HERON"; "ROBIN"; "FINCH"; "MOOSE"; "BISON";
-     "CAMEL"; "LLAMA"; "HIPPO"; "RHINO"; "ZEBRA"; "TIGER"; "PUMA"; "LYNX";
-     "SLOTH"; "SKUNK"; "BADGER"; "WEASEL"; "MARMOT"; "WOMBAT"; "QUOKKA"; "DODO";
-     "EMU"; "IBIS"; "CRANE"; "STORK"; "RAVEN"; "MAGPIE"; "WREN"; "LARK";
-     "TROUT"; "PIKE"; "PERCH"; "SQUID"; "PRAWN"; "CRAB"; "SEAL"; "ORCA" |]
-
-let room_code rng =
-  Printf.sprintf "%s-%02d" code_words.(Rng.int rng 64) (Rng.int rng 100)

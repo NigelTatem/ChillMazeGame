@@ -73,7 +73,7 @@ type player_info = {
 type msg =
   (* handshake / lobby *)
   | Hello of { name : string; ver : int }
-  | Welcome of { player_id : int; room_code : string }
+  | Welcome of { player_id : int }
   | Reject of { reason : string }
   | Lobby_state of { players : player_info list; host : int }
   | Pick_char of { chr : int }
@@ -139,8 +139,7 @@ let tag t fields = `Assoc (("t", `String t) :: fields)
 
 let to_json = function
   | Hello { name; ver } -> tag "hello" [ ("name", `String name); ("ver", `Int ver) ]
-  | Welcome { player_id; room_code } ->
-    tag "welcome" [ ("id", `Int player_id); ("code", `String room_code) ]
+  | Welcome { player_id } -> tag "welcome" [ ("id", `Int player_id) ]
   | Reject { reason } -> tag "reject" [ ("reason", `String reason) ]
   | Lobby_state { players; host } ->
     tag "lobby" [ ("players", `List (List.map player_to_json players)); ("host", `Int host) ]
@@ -192,8 +191,7 @@ let num j = match j with `Int i -> float_of_int i | `Float f -> f | _ -> raise (
 let of_json j =
   match j |> member "t" |> to_string with
   | "hello" -> Hello { name = j |> member "name" |> to_string; ver = j |> member "ver" |> to_int }
-  | "welcome" ->
-    Welcome { player_id = j |> member "id" |> to_int; room_code = j |> member "code" |> to_string }
+  | "welcome" -> Welcome { player_id = j |> member "id" |> to_int }
   | "reject" -> Reject { reason = j |> member "reason" |> to_string }
   | "lobby" ->
     Lobby_state

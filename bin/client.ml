@@ -52,11 +52,8 @@ type model = {
   mutable screen : Game_state.screen;
   mutable conn : conn_state;
   mutable name : string;
-  mutable code_input : string;
-  mutable focus_code : bool;
   mutable status : string;
   mutable my_pid : int;
-  mutable room_code : string;
   mutable players : Protocol.player_info list;
   mutable host : int;
   mutable toast : (string * bool * float) option;
@@ -71,8 +68,8 @@ type model = {
 }
 
 let m =
-  { screen = Game_state.Title; conn = Offline; name = ""; code_input = "KIWI-";
-    focus_code = false; status = ""; my_pid = 0; room_code = "KIWI-42"; players = [];
+  { screen = Game_state.Title; conn = Offline; name = "";
+    status = ""; my_pid = 0; players = [];
     host = 0; toast = None; game = None; prank = Prank.create_store (); prank_input = "";
     upload_chunks = []; upload_total = 0; vid_rx = Hashtbl.create 2; last_button = false }
 
@@ -150,7 +147,6 @@ let new_game ~seed ~n ~assignments =
 let start_offline () =
   if m.name = "" then m.name <- "PLAYER";
   synth_offline_players ();
-  m.room_code <- "SOLO-01";
   m.screen <- Game_state.Lobby
 
 let start_offline_game () =
@@ -232,9 +228,8 @@ let step_confetti g =
 
 let handle_msg (msg : Protocol.msg) =
   match msg with
-  | Protocol.Welcome { player_id; room_code } ->
+  | Protocol.Welcome { player_id } ->
     m.my_pid <- player_id;
-    m.room_code <- room_code;
     m.screen <- Game_state.Lobby
   | Protocol.Reject { reason } ->
     m.status <- reason;
@@ -389,12 +384,11 @@ let text_input_key ?(upper = true) c ~(target : string) ~max_len =
 
 let handle_title_key c =
   match c with
-  | '\t' -> m.focus_code <- not m.focus_code
-  | '\r' | '\n' -> ()
-  | _ ->
-    if m.focus_code then m.code_input <- text_input_key c ~target:m.code_input ~max_len:10
-    else m.name <- text_input_key c ~target:m.name ~max_len:8
+  | '\t' | '\r' | '\n' -> ()
+  | _ -> m.name <- text_input_key c ~target:m.name ~max_len:8
 
+(* No room code anymore: the demo pre-wires every desktop to the same server,
+   so HOST and JOIN both just connect; the first player in becomes host. *)
 let handle_title_click pos =
   if Render.button_hit Render.title_host_btn pos then begin
     if !offline_arg then start_offline ()
@@ -405,8 +399,6 @@ let handle_title_click pos =
     if !offline_arg then toast ~error:true "OFFLINE MODE - HOST A SOLO MAZE INSTEAD"
     else if connect_to_server () then m.status <- "JOINING..."
   end
-  else if Render.button_hit Render.title_code_field pos then m.focus_code <- true
-  else if Render.button_hit Render.title_name_field pos then m.focus_code <- false
 
 (* Offline, the lobby is local state: picks/ready mutate the synth roster and
    START launches the solo maze directly. Online, everything goes via server. *)
@@ -433,8 +425,6 @@ let handle_lobby_click pos =
     else send (Protocol.Set_ready { ready })
   end
   else if Render.button_hit Render.lobby_prank_btn pos then m.screen <- Game_state.Prank_setup
-  else if Render.button_hit Render.lobby_copy_btn pos && not solo then
-    toast (Printf.sprintf "SHARE %s OUT LOUD - MAZE SCALES TO 1-4" m.room_code)
   else if Render.button_hit Render.lobby_start_btn pos && is_host () then begin
     if solo then begin
       let all_ready = List.for_all (fun (p : Protocol.player_info) -> p.ready) m.players in
@@ -593,7 +583,7 @@ let draw_game g ~overlay_countdown =
     ~speed:(Physics.speed g.cursor) ~trail:g.trail g.cursor.pos;
   List.iter (fun (x, y, at) -> Render.draw_ping (x, y) ~age:(now () -. at)) g.pings;
   let elapsed = if overlay_countdown = None then now () -. g.started_at else 0. in
-  Render.draw_hud ~room_code:m.room_code
+  Render.draw_hud
     ~players:(Array.to_list g.chr_of_section)
     ~statuses:(hud_statuses g) ~elapsed:(max 0. elapsed);
   (match g.banner with
@@ -637,14 +627,12 @@ let blame_rows g culprit_section t =
 
 let draw_current () =
   (match m.screen with
-  | Game_state.Title ->
-    Render.draw_title ~name:m.name ~code:m.code_input ~focus_code:m.focus_code ~status:m.status
-      ~time:(now ())
+  | Game_state.Title -> Render.draw_title ~name:m.name ~status:m.status ~time:(now ())
   | Game_state.Lobby ->
     let any_no_video =
       List.exists (fun (p : Protocol.player_info) -> p.vstatus = Protocol.No_video) m.players
     in
-    Render.draw_lobby ~room_code:m.room_code ~players:m.players ~me:(Some m.my_pid) ~host:m.host
+    Render.draw_lobby ~players:m.players ~me:(Some m.my_pid) ~host:m.host
       ~any_no_video ~solo:(m.conn = Offline) ~mouse:(Graphics.mouse_pos ())
   | Game_state.Prank_setup ->
     let uploading_pct =

@@ -42,7 +42,6 @@ type phase = Lobby | Playing of game
 let clients : (int, client) Hashtbl.t = Hashtbl.create 4
 let videos : (int, video) Hashtbl.t = Hashtbl.create 4
 let phase = ref Lobby
-let room_code = Theme.room_code (Rng.create (Rng.fresh_seed ()))
 
 let now () = Unix.gettimeofday ()
 let log fmt = Printf.ksprintf (fun s -> Printf.printf "[server] %s\n%!" s) fmt
@@ -171,7 +170,7 @@ let handle_msg c (msg : Protocol.msg) =
       (match List.find_opt (fun ch -> not (taken ch)) [ 0; 1; 2; 3 ] with
       | Some ch -> c.chr <- Some ch
       | None -> ());
-      Net.send c.conn (Protocol.Welcome { player_id = c.pid; room_code });
+      Net.send c.conn (Protocol.Welcome { player_id = c.pid });
       (* late joiner catches up on already-shared videos *)
       Hashtbl.iter (fun owner v -> if owner <> c.pid then push_video_to c.conn ~owner v) videos;
       broadcast_lobby ()
@@ -271,7 +270,7 @@ let () =
   Unix.bind listen_fd (Unix.ADDR_INET (Unix.inet_addr_any, !port));
   Unix.listen listen_fd 8;
   Unix.set_nonblock listen_fd;
-  log "listening on port %d - room code %s" !port room_code;
+  log "listening on port %d" !port;
   let last_cursor_broadcast = ref 0. in
   while true do
     let fds = listen_fd :: Hashtbl.fold (fun _ c acc -> c.conn.Net.fd :: acc) clients [] in
