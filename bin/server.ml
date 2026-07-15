@@ -308,26 +308,38 @@ let admit_to room conn ~name =
   broadcast_lobby room;
   log "[%s] joined: pid %d (%s)" room.code c.pid c.name
 
-let handle_hello conn ~name ~ver ~code =
+let open_room code =
+  let room =
+    { code; clients = Hashtbl.create 4; videos = Hashtbl.create 4;
+      phase = Lobby; last_cursor_broadcast = 0. }
+  in
+  Hashtbl.replace rooms code room;
+  log "[%s] room opened" code;
+  room
+
+let join_room room conn ~name =
+  if Hashtbl.length room.clients >= 4 then reject conn "ROOM FULL (4/4) - SORRY!"
+  else if (match room.phase with Playing _ -> true | Lobby -> false) then
+    reject conn "MATCH IN PROGRESS - TRY AFTER THIS ROUND"
+  else admit_to room conn ~name
+
+let handle_hello conn ~name ~ver ~code ~create =
   if ver <> Protocol.version then reject conn "VERSION MISMATCH"
   else
     match code with
-    | None ->
-      let room =
-        { code = fresh_room_code (); clients = Hashtbl.create 4; videos = Hashtbl.create 4;
-          phase = Lobby; last_cursor_broadcast = 0. }
-      in
-      Hashtbl.replace rooms room.code room;
-      log "[%s] room opened" room.code;
-      admit_to room conn ~name
+    | None -> admit_to (open_room (fresh_room_code ())) conn ~name
     | Some code -> (
-      match Hashtbl.find_opt rooms (normalize_code code) with
-      | None -> reject conn "NO MAZE WITH THAT CODE - CHECK THE SPELLING"
-      | Some room ->
-        if Hashtbl.length room.clients >= 4 then reject conn "ROOM FULL (4/4) - SORRY!"
-        else if (match room.phase with Playing _ -> true | Lobby -> false) then
-          reject conn "MATCH IN PROGRESS - TRY AFTER THIS ROUND"
-        else admit_to room conn ~name)
+      let code = normalize_code code in
+      if code = "" || String.length code > 10 then
+        reject conn "THAT CODE LOOKS WRONG - 1 TO 10 LETTERS"
+      else
+        match Hashtbl.find_opt rooms code with
+        | Some room -> join_room room conn ~name
+        | None ->
+          (* create = pre-wired desktops hosting under their fixed code;
+             whoever arrives first opens it, the rest pile in *)
+          if create then admit_to (open_room code) conn ~name
+          else reject conn "NO MAZE WITH THAT CODE - CHECK THE SPELLING")
 
 let () =
   (Sys.set_signal Sys.sigpipe Sys.Signal_ignore [@alert "-unsafe_multidomain"]);
@@ -361,11 +373,13 @@ let () =
         let msgs = Net.recv conn in
         let hello =
           List.find_map
-            (function Protocol.Hello { name; ver; code } -> Some (name, ver, code) | _ -> None)
+            (function
+              | Protocol.Hello { name; ver; code; create } -> Some (name, ver, code, create)
+              | _ -> None)
             msgs
         in
         match hello with
-        | Some (name, ver, code) -> handle_hello conn ~name ~ver ~code
+        | Some (name, ver, code, create) -> handle_hello conn ~name ~ver ~code ~create
         | None -> if not conn.Net.closed then still_pending := conn :: !still_pending)
       !pending;
     pending := !still_pending;

@@ -85,6 +85,10 @@ let offline_arg = ref false
 let smoke_arg = ref false
 let at_arg = ref "" (* "x,y" window position — handy on WM-less displays *)
 
+(* fixed room for pre-wired demo desktops: pre-fills the JOIN field, and
+   HOST creates/enters this exact code instead of a random one *)
+let room_arg = ref ""
+
 let online () = match m.conn with Online c when not c.Net.closed -> Some c | _ -> None
 let send msg = match online () with Some c -> Net.send c msg | None -> ()
 let is_host () = match m.conn with Offline -> true | Online _ -> m.my_pid = m.host
@@ -164,8 +168,9 @@ let section_of_pid g pid =
 
 (* ---------------- networking ---------------- *)
 
-(* code = None hosts a fresh room; Some code joins a friend's room *)
-let connect_to_server ~code =
+(* code = None hosts a fresh room; Some code joins a friend's room;
+   create makes Some code open the room if it doesn't exist yet *)
+let connect_to_server ~code ~create =
   match online () with
   | Some _ -> true
   | None -> (
@@ -173,7 +178,7 @@ let connect_to_server ~code =
       if m.name = "" then m.name <- "PLAYER";
       let c = Net.connect ~host:!host_arg ~port:!port_arg in
       m.conn <- Online c;
-      Net.send c (Protocol.Hello { name = m.name; ver = Protocol.version; code });
+      Net.send c (Protocol.Hello { name = m.name; ver = Protocol.version; code; create });
       true
     with _ ->
       m.status <- Printf.sprintf "COULD NOT REACH SERVER %s:%d" !host_arg !port_arg;
@@ -415,8 +420,9 @@ let handle_title_key c =
    JOIN sends the typed code and the server routes us to that room. *)
 let handle_title_click pos =
   if Render.button_hit Render.title_host_btn pos then begin
+    let code = if !room_arg = "" then None else Some !room_arg in
     if !offline_arg then start_offline ()
-    else if connect_to_server ~code:None then m.status <- "OPENING A ROOM..."
+    else if connect_to_server ~code ~create:true then m.status <- "OPENING A ROOM..."
     else start_offline () (* graceful cut line: no server -> solo *)
   end
   else if Render.button_hit Render.title_join_btn pos then begin
@@ -425,7 +431,7 @@ let handle_title_click pos =
       m.focus_code <- true;
       toast ~error:true "TYPE A FRIEND'S ROOM CODE FIRST - OR HOST A NEW MAZE"
     end
-    else if connect_to_server ~code:(Some (String.trim m.code_input)) then
+    else if connect_to_server ~code:(Some (String.trim m.code_input)) ~create:false then
       m.status <- "JOINING..."
   end
   else if Render.button_hit Render.title_code_field pos then m.focus_code <- true
@@ -894,9 +900,12 @@ let () =
       ("--port", Arg.Set_int port_arg, "server port (default 7777)");
       ("--name", Arg.String (fun s -> m.name <- String.uppercase_ascii s), "nickname");
       ("--at", Arg.Set_string at_arg, "window position as x,y (for WM-less displays)");
+      ("--room", Arg.String (fun s -> room_arg := String.uppercase_ascii (String.trim s)),
+       "fixed room code: pre-fills JOIN, HOST opens this exact room");
       ("--smoke", Arg.Set smoke_arg, "draw all screens once and exit") ]
   in
   Arg.parse args (fun _ -> ()) "steady client";
+  m.code_input <- !room_arg;
   let position =
     match String.split_on_char ',' !at_arg with
     | [ x; y ] -> ( try Printf.sprintf "+%d+%d" (int_of_string x) (int_of_string y) with _ -> "")

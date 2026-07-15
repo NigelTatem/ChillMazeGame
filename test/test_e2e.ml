@@ -68,7 +68,8 @@ let () =
       in
       let c1 = (connect_retry 50, Queue.create ()) in
       let conn1 = fst c1 in
-      Net.send conn1 (Protocol.Hello { name = "AVA"; ver = Protocol.version; code = None });
+      Net.send conn1
+        (Protocol.Hello { name = "AVA"; ver = Protocol.version; code = None; create = false });
       let pid1, code =
         wait_for c1 ~what:"welcome c1" (function
           | Protocol.Welcome { player_id; room_code } -> `Take (player_id, room_code)
@@ -77,7 +78,8 @@ let () =
       check "room code shape" (String.contains code '-');
       let c2 = (connect_retry 5, Queue.create ()) in
       let conn2 = fst c2 in
-      Net.send conn2 (Protocol.Hello { name = "BEN"; ver = Protocol.version; code = Some code });
+      Net.send conn2
+        (Protocol.Hello { name = "BEN"; ver = Protocol.version; code = Some code; create = false });
       let pid2 =
         wait_for c2 ~what:"welcome c2" (function
           | Protocol.Welcome { player_id; _ } -> `Take player_id

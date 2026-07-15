@@ -72,8 +72,10 @@ type player_info = {
 
 type msg =
   (* handshake / lobby *)
-  (* code = None hosts a fresh room; Some code joins that room *)
-  | Hello of { name : string; ver : int; code : string option }
+  (* code = None hosts a fresh room; Some code joins that room. create with
+     Some code means "host under this exact code" (make the room if missing) —
+     used by pre-wired demo desktops that share a fixed code. *)
+  | Hello of { name : string; ver : int; code : string option; create : bool }
   | Welcome of { player_id : int; room_code : string }
   | Reject of { reason : string }
   | Lobby_state of { players : player_info list; host : int }
@@ -139,10 +141,11 @@ let player_of_json j =
 let tag t fields = `Assoc (("t", `String t) :: fields)
 
 let to_json = function
-  | Hello { name; ver; code } ->
+  | Hello { name; ver; code; create } ->
     tag "hello"
       (("name", `String name) :: ("ver", `Int ver)
-      :: (match code with Some c -> [ ("code", `String c) ] | None -> []))
+      :: ((match code with Some c -> [ ("code", `String c) ] | None -> [])
+         @ if create then [ ("create", `Bool true) ] else []))
   | Welcome { player_id; room_code } ->
     tag "welcome" [ ("id", `Int player_id); ("code", `String room_code) ]
   | Reject { reason } -> tag "reject" [ ("reason", `String reason) ]
@@ -199,7 +202,8 @@ let of_json j =
     Hello
       { name = j |> member "name" |> to_string;
         ver = j |> member "ver" |> to_int;
-        code = (match j |> member "code" with `String c -> Some c | _ -> None) }
+        code = (match j |> member "code" with `String c -> Some c | _ -> None);
+        create = (match j |> member "create" with `Bool b -> b | _ -> false) }
   | "welcome" ->
     Welcome { player_id = j |> member "id" |> to_int; room_code = j |> member "code" |> to_string }
   | "reject" -> Reject { reason = j |> member "reason" |> to_string }
