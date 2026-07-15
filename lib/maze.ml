@@ -51,6 +51,15 @@ let flavor_name = function
   | Halls -> "THE LONG HALLS"
   | Twisty -> "THE TWISTER"
 
+(* Room topology, rolled per seed for N>=2: Rooms = each player sealed in
+   their own room (four quadrants at N=4), joined only through the gate
+   dependency; Shared = one big labyrinth every player shares, with all their
+   goals scattered inside it (ported from Knot Alone's single-room mazes).
+   N=1 is always a single room. *)
+type mode = Rooms | Shared
+
+let mode_name = function Rooms -> "SEALED ROOMS" | Shared -> "OPEN LABYRINTH"
+
 (* Short human-friendly maze number for HUD/win copy (full seed is an int64
    eyesore; this is display-only, the real seed still drives generation). *)
 let short_id seed = Int64.to_int (Int64.rem (Int64.abs seed) 10_000L)
@@ -59,10 +68,12 @@ type t = {
   seed : int64;
   n : int;
   flavor : flavor;
+  mode : mode;
   sections : section array;
-  walls : rect array;    (* rounded islands, radius 8, wall_fill *)
+  walls : rect array;    (* rounded islands + pinch nubs, radius 8, wall_fill *)
   dividers : rect array; (* solid ink margins between/around sections *)
   gates : gate array;
+  pinches : rect array;  (* the narrowed gaps, for the danger highlight *)
 }
 
 let wall_thick = 16
@@ -71,6 +82,11 @@ let goal_radius = 32.
 let spawn_safe_radius = 34.
 let key_radius = 18.
 let play_h = 720
+
+(* A pinch narrows a corridor doorway down to this width: a real squeeze the
+   smoothed cursor loves to overshoot, but the centred solution path still
+   clears the hitbox (pinch_width/2 > Physics.hitbox_radius). *)
+let pinch_width ~corridor = max 40 (corridor / 2)
 
 (* ---- tile-grid geometry -------------------------------------------------- *)
 
@@ -168,6 +184,26 @@ let path_to parent dst =
   in
   go [] dst
 
+(* A reachable cell OFF the solution path, mid-to-deep (40-100% of goal depth)
+   so grabbing the key is a real detour; fallback = the path's midpoint. *)
+let pick_key rng ~dist ~path ~goal_depth ~cols ~rows =
+  let on_path = Hashtbl.create 32 in
+  List.iter (fun c -> Hashtbl.replace on_path c ()) path;
+  let lo = max 2 (goal_depth * 2 / 5) in
+  let cands = ref [] in
+  for cy = 0 to rows - 1 do
+    for cx = 0 to cols - 1 do
+      let d = dist.(cy).(cx) in
+      if d >= lo && d <= goal_depth && not (Hashtbl.mem on_path (cx, cy)) then
+        cands := (cx, cy) :: !cands
+    done
+  done;
+  match !cands with
+  | [] -> List.nth path (List.length path / 2)
+  | l ->
+    let arr = Array.of_list (List.rev l) in
+    arr.(Rng.int rng (Array.length arr))
+
 (* Per-N layout: section bounds, pitch, corridor. *)
 let layout n =
   let pitch, corridor = if n = 4 then (88, 72) else (104, 88) in
@@ -208,26 +244,7 @@ let gen_section rng ~flavor ~player ~bounds ~pitch ~corridor =
   in
   let goal_depth = dist.(snd goal_cell).(fst goal_cell) in
   let path = path_to parent goal_cell in
-  (* key pickup: a reachable cell OFF the solution path, mid-to-deep (40-100%
-     of goal depth) so it's a real detour; fallback = the path's midpoint. *)
-  let key_cell =
-    let on_path = Hashtbl.create 32 in
-    List.iter (fun c -> Hashtbl.replace on_path c ()) path;
-    let lo = max 2 (goal_depth * 2 / 5) in
-    let cands = ref [] in
-    for cy = 0 to rows - 1 do
-      for cx = 0 to cols - 1 do
-        let d = dist.(cy).(cx) in
-        if d >= lo && d <= goal_depth && not (Hashtbl.mem on_path (cx, cy)) then
-          cands := (cx, cy) :: !cands
-      done
-    done;
-    match !cands with
-    | [] -> List.nth path (List.length path / 2)
-    | l ->
-      let arr = Array.of_list (List.rev l) in
-      arr.(Rng.int rng (Array.length arr))
-  in
+  let key_cell = pick_key rng ~dist ~path ~goal_depth ~cols ~rows in
   let s =
     { player; bounds; origin; cols; rows; pitch; corridor; grid;
       spawn = (0., 0.); goal = (0., 0.); key = (0., 0.); dist; goal_depth; path }
@@ -310,6 +327,17 @@ let dividers_of_section s =
 
 (* ---- gates ---------------------------------------------------------------- *)
 
+(* (tx, ty): the wall-slot tile of the carved opening between two adjacent
+   cells. In Shared mode every section shares one grid + origin, so this is a
+   stable per-doorway key across the different players' routes. *)
+let path_edge_tile (c1x, c1y) (c2x, c2y) = (c1x + c2x + 1, c1y + c2y + 1)
+
+let tile_rect s (tx, ty) =
+  let gx, gy = s.origin in
+  let x = tile_px gx s.pitch tx and y = tile_px gy s.pitch ty in
+  let w = tile_size ~corridor:s.corridor tx and h = tile_size ~corridor:s.corridor ty in
+  { x; y; w; h }
+
 (* Place a gate on [s]'s solution path at 55-70% of its depth: the gate fills
    the carved opening between two consecutive path cells. *)
 let place_gate rng s ~gid ~opener =
@@ -317,19 +345,17 @@ let place_gate rng s ~gid ~opener =
   let len = Array.length path in
   let lo = max 1 (len * 55 / 100) and hi = max 1 (min (len - 1) (len * 70 / 100)) in
   let k = if hi <= lo then lo else lo + Rng.int rng (hi - lo + 1) in
-  let (c1x, c1y) = path.(k - 1) and (c2x, c2y) = path.(k) in
-  let tx = c1x + c2x + 1 and ty = c1y + c2y + 1 in
-  let gx, gy = s.origin in
-  let x = tile_px gx s.pitch tx and y = tile_px gy s.pitch ty in
-  let w = tile_size ~corridor:s.corridor tx and h = tile_size ~corridor:s.corridor ty in
-  { gid; grect = { x; y; w; h }; horizontal = (h = wall_thick); owner = s.player; opener }
+  let grect = tile_rect s (path_edge_tile path.(k - 1) path.(k)) in
+  { gid; grect; horizontal = (grect.h = wall_thick); owner = s.player; opener }
 
-(* Which passage does a gate block, in cell coords? Used for BFS validation. *)
+(* Which passage does a gate block, in cell coords? Used for BFS validation.
+   A gate is deadly (and blocking) only to its OWNER in both modes, so peers
+   in a Shared labyrinth pass freely through someone else's locked gate --
+   which also keeps the dependency DAG solvable on the shared tree. *)
 let gate_blocks_edge s g (c1 : int * int) (c2 : int * int) =
   if g.owner <> s.player then false
   else
-    let (x1, y1) = c1 and (x2, y2) = c2 in
-    let tx = x1 + x2 + 1 and ty = y1 + y2 + 1 in
+    let tx, ty = path_edge_tile c1 c2 in
     let gx, gy = s.origin in
     tile_px gx s.pitch tx = g.grect.x && tile_px gy s.pitch ty = g.grect.y
 
@@ -374,39 +400,160 @@ let solvable sections gates =
   done;
   Array.for_all (fun f -> f) finished
 
+(* ---- pinches -------------------------------------------------------------- *)
+
+(* Narrow one doorway on [s]'s path into a pinch: two wall nubs flanking a
+   [pinch_width]-wide gap. Returns the nub rects (folded into [walls], so
+   collision & rendering pick them up for free) and the open gap rect. *)
+let pinch_nubs s (c1, c2) =
+  let r = tile_rect s (path_edge_tile c1 c2) in
+  let pw = pinch_width ~corridor:s.corridor in
+  if r.w = wall_thick then
+    (* horizontal passage: opening is 16px wide, corridor tall -> pinch in y *)
+    let side = (r.h - pw) / 2 in
+    ( [ { r with h = side }; { r with y = r.y + r.h - side; h = side } ],
+      { r with y = r.y + side; h = pw } )
+  else
+    (* vertical passage: opening is corridor wide, 16px tall -> pinch in x *)
+    let side = (r.w - pw) / 2 in
+    ( [ { r with w = side }; { r with x = r.x + r.w - side; w = side } ],
+      { r with x = r.x + side; w = pw } )
+
+(* One pinch per route, 30-50% deep (clear of the gate band), deduped by gap
+   position so a shared doorway is pinched only once. *)
+let place_pinches rng sections =
+  let seen = Hashtbl.create 16 in
+  let nubs = ref [] and gaps = ref [] in
+  Array.iter
+    (fun s ->
+      let path = Array.of_list s.path in
+      let len = Array.length path in
+      if len >= 4 then begin
+        let lo = max 1 (len * 30 / 100) and hi = max 1 (min (len - 1) (len * 50 / 100)) in
+        let k = if hi <= lo then lo else lo + Rng.int rng (hi - lo + 1) in
+        let ns, gap = pinch_nubs s (path.(k - 1), path.(k)) in
+        let key = (gap.x, gap.y) in
+        if not (Hashtbl.mem seen key) then begin
+          Hashtbl.replace seen key ();
+          nubs := ns @ !nubs;
+          gaps := gap :: !gaps
+        end
+      end)
+    sections;
+  (Array.of_list !nubs, Array.of_list !gaps)
+
+(* ---- mode generators ------------------------------------------------------ *)
+
+let gate_chain rng sections ~n =
+  if n = 1 then [||]
+  else begin
+    let perm = Array.init n (fun i -> i) in
+    Rng.shuffle rng perm;
+    (* perm.(0) is the OPENER: no gate. Chain: perm.(i-1) opens perm.(i). *)
+    Array.init (n - 1) (fun i ->
+        place_gate rng sections.(perm.(i + 1)) ~gid:i ~opener:perm.(i))
+  end
+
+(* Roll A: one room per player, tiled by [layout] (four quadrants at N=4). *)
+let gen_rooms rng ~flavor ~n =
+  let bounds, pitch, corridor = layout n in
+  let path_range = if n = 1 then (22, 30) else (16, 22) in
+  let sections =
+    Array.of_list
+      (List.mapi
+         (fun player b ->
+           gen_section_tuned rng ~flavor ~player ~bounds:b ~pitch ~corridor ~path_range)
+         bounds)
+  in
+  (sections, gate_chain rng sections ~n)
+
+(* n deep, well-separated goal cells for the shared labyrinth: the deepest
+   cells (BFS from the common spawn) that stay a separation apart, so routes
+   diverge and their gates can land on distinct doorways. *)
+let choose_shared_goals ~dist ~cols ~rows ~spawn ~n =
+  let man (ax, ay) (bx, by) = abs (ax - bx) + abs (ay - by) in
+  let cells = ref [] in
+  for cy = 0 to rows - 1 do
+    for cx = 0 to cols - 1 do
+      if dist.(cy).(cx) > 0 then cells := (cx, cy) :: !cells
+    done
+  done;
+  let arr = Array.of_list !cells in
+  Array.sort
+    (fun a b ->
+      let da = dist.(snd a).(fst a) and db = dist.(snd b).(fst b) in
+      if da <> db then compare db da else compare a b)
+    arr;
+  let rec pick sep =
+    let chosen = ref [] in
+    Array.iter
+      (fun c ->
+        if List.length !chosen < n && man c spawn >= sep
+           && List.for_all (fun o -> man c o >= sep) !chosen
+        then chosen := c :: !chosen)
+      arr;
+    if List.length !chosen >= n || sep <= 1 then Array.of_list (List.rev !chosen)
+    else pick (sep - 1)
+  in
+  pick 3
+
+(* Roll B: one big shared maze, everyone spawns at a common cell and each
+   player owns a distinct goal scattered deep inside it. *)
+let gen_shared rng ~flavor ~n =
+  let bounds = { x = 0; y = 0; w = 1280; h = play_h } in
+  let pitch = 88 and corridor = 72 in
+  let cols = max 2 ((bounds.w - wall_thick) / pitch) in
+  let rows = max 2 ((bounds.h - wall_thick) / pitch) in
+  let gw = grid_px_size ~pitch cols and gh = grid_px_size ~pitch rows in
+  let origin = (bounds.x + ((bounds.w - gw) / 2), bounds.y + ((bounds.h - gh) / 2)) in
+  let grid = carve rng ~flavor ~cols ~rows in
+  let spawn_cell = (cols / 2, 0) in
+  let dist, parent = bfs grid ~cols ~rows spawn_cell in
+  let goals = choose_shared_goals ~dist ~cols ~rows ~spawn:spawn_cell ~n in
+  let templ =
+    { player = 0; bounds; origin; cols; rows; pitch; corridor; grid;
+      spawn = (0., 0.); goal = (0., 0.); key = (0., 0.); dist; goal_depth = 0; path = [] }
+  in
+  let spawn_px = cell_center templ spawn_cell in
+  let sections =
+    Array.init n (fun i ->
+        let goal_cell = goals.(i) in
+        let goal_depth = dist.(snd goal_cell).(fst goal_cell) in
+        let path = path_to parent goal_cell in
+        let key_cell = pick_key rng ~dist ~path ~goal_depth ~cols ~rows in
+        { templ with
+          player = i;
+          spawn = spawn_px;
+          goal = cell_center templ goal_cell;
+          key = cell_center templ key_cell;
+          goal_depth;
+          path })
+  in
+  (sections, gate_chain rng sections ~n)
+
+(* ---- top level ------------------------------------------------------------ *)
+
 let generate ~seed ~n =
   if n < 1 || n > 4 then invalid_arg "Maze.generate: n must be 1..4";
   let rec attempt round =
     let rng = Rng.create (Int64.add seed (Int64.of_int (round * 1_000_003))) in
     let flavor = match Rng.int rng 3 with 0 -> Classic | 1 -> Halls | _ -> Twisty in
-    let bounds, pitch, corridor = layout n in
-    let path_range = if n = 1 then (22, 30) else (16, 22) in
-    let sections =
-      Array.of_list
-        (List.mapi
-           (fun player b ->
-             gen_section_tuned rng ~flavor ~player ~bounds:b ~pitch ~corridor ~path_range)
-           bounds)
+    let shared = n >= 2 && Rng.bool rng in
+    let sections, gates =
+      if shared then gen_shared rng ~flavor ~n else gen_rooms rng ~flavor ~n
     in
-    let gates =
-      if n = 1 then [||]
-      else begin
-        let perm = Array.init n (fun i -> i) in
-        Rng.shuffle rng perm;
-        (* perm.(0) is the OPENER: no gate. Chain: perm.(i-1) opens perm.(i). *)
-        Array.init (n - 1) (fun i ->
-            place_gate rng sections.(perm.(i + 1)) ~gid:i ~opener:perm.(i))
-      end
-    in
-    if solvable sections gates || round >= 8 then (flavor, sections, gates)
+    if solvable sections gates || round >= 8 then (rng, flavor, shared, sections, gates)
     else attempt (round + 1)
   in
-  let flavor, sections, gates = attempt 0 in
-  let walls = Array.of_list (Array.to_list sections |> List.concat_map islands_of_section) in
-  let dividers =
-    Array.of_list (Array.to_list sections |> List.concat_map dividers_of_section)
-  in
-  { seed; n; flavor; sections; walls; dividers; gates }
+  let rng, flavor, shared, sections, gates = attempt 0 in
+  let mode = if shared then Shared else Rooms in
+  (* Shared mode: all sections share one grid, so draw its walls/margins once. *)
+  let base = if shared then [| sections.(0) |] else sections in
+  let islands = Array.to_list base |> List.concat_map islands_of_section in
+  let dividers = Array.of_list (Array.to_list base |> List.concat_map dividers_of_section) in
+  let nubs, pinches = place_pinches rng sections in
+  let walls = Array.of_list (islands @ Array.to_list nubs) in
+  { seed; n; flavor; mode; sections; walls; dividers; gates; pinches }
 
 (* Percent of the section cleared, for the blame report: BFS depth of the
    cell under [pos] relative to the goal depth. *)

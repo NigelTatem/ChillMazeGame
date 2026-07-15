@@ -24,6 +24,7 @@ type client = {
   mutable upload : Buffer.t option; (* in-flight upload *)
   mutable upload_meta : (string * int * string) option; (* fname, size, md5 *)
   mutable cursor : float * float;
+  mutable lobby_mouse : (float * float) option; (* latest pre-game mouse, for lobby cursor fan-out *)
   mutable finished : bool;
   mutable finish_time : float;
   mutable last_ping_emote : float;
@@ -239,6 +240,7 @@ let handle_msg room c (msg : Protocol.msg) =
     then
       Net.send c.conn (Protocol.Toast { error = true; text = "START UNLOCKS WHEN EVERYONE IS READY" })
     else start_game room
+  | Protocol.Lobby_mouse { x; y }, Lobby -> c.lobby_mouse <- Some (x, y)
   | Protocol.Request_lobby, Lobby -> if c.pid = host_pid room then broadcast room Protocol.To_lobby
   | Protocol.Cursor { x; y }, Playing _ -> c.cursor <- (x, y)
   | Protocol.Finish, Playing g -> handle_finish room c g
@@ -292,8 +294,8 @@ let admit_to room conn ~name =
   let pid = List.find (fun p -> not (Hashtbl.mem room.clients p)) [ 0; 1; 2; 3 ] in
   let c =
     { conn; pid; name = ""; chr = None; ready = false; vstatus = Protocol.No_video;
-      upload = None; upload_meta = None; cursor = (0., 0.); finished = false;
-      finish_time = 0.; last_ping_emote = 0. }
+      upload = None; upload_meta = None; cursor = (0., 0.); lobby_mouse = None;
+      finished = false; finish_time = 0.; last_ping_emote = 0. }
   in
   Hashtbl.replace room.clients pid c;
   c.name <- (if name = "" then Printf.sprintf "PLAYER%d" (c.pid + 1) else name);
@@ -422,7 +424,22 @@ let () =
               broadcast room Protocol.Resume
             end
           end
-        | Lobby -> ())
+        | Lobby ->
+          (* live lobby cursors at 30Hz; only worth sending with 2+ players,
+             and only for players who have actually moved their mouse *)
+          if
+            Hashtbl.length room.clients > 1
+            && now () -. room.last_cursor_broadcast >= 1. /. 30.
+          then begin
+            room.last_cursor_broadcast <- now ();
+            let cursors =
+              Hashtbl.fold
+                (fun _ c acc ->
+                  match c.lobby_mouse with Some (x, y) -> (c.pid, x, y) :: acc | None -> acc)
+                room.clients []
+            in
+            if cursors <> [] then broadcast room (Protocol.Lobby_cursors { cursors })
+          end)
       rooms;
     Hashtbl.iter (fun _ room -> iter_clients room (fun c -> Net.flush c.conn)) rooms
   done

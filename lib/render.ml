@@ -214,7 +214,22 @@ let draw_maze_base (m : Maze.t) ~dim_sections =
     (fun (r : Maze.rect) ->
       (* 3px ink outline per the handoff's shape rules (interactive weight) *)
       outlined_round_rect ~fill:wall_fill ~outline:ink ~t:3 r.x r.y r.w r.h Maze.corner_radius)
-    m.walls
+    m.walls;
+  (* pinch cue: poppy "lips" at the squeeze mouth so the narrowing reads as a
+   deliberate danger, not a glitch. A tall gap is a horizontal passage (lips
+   top/bottom); a wide gap is a vertical one (lips left/right). *)
+  Graphics.set_color poppy;
+  Array.iter
+    (fun (r : Maze.rect) ->
+      if r.w < r.h then begin
+        Graphics.fill_rect r.x r.y r.w 3;
+        Graphics.fill_rect r.x (r.y + r.h - 3) r.w 3
+      end
+      else begin
+        Graphics.fill_rect r.x r.y 3 r.h;
+        Graphics.fill_rect (r.x + r.w - 3) r.y 3 r.h
+      end)
+    m.pinches
 
 (* [keys] = per-section key collected; a goal stays "locked" (tint + dashed
    ring) until its key is grabbed. The goal pad pulses gently, stepped.
@@ -436,7 +451,7 @@ let lobby_prank_btn = { bx = 40; by = 40; bw = 260; bh = 60; blabel = "PRANK SET
 let lobby_ready_btn = { bx = 340; by = 40; bw = 200; bh = 60; blabel = "READY" }
 let lobby_start_btn = { bx = Theme.screen_w - 320; by = 40; bw = 280; bh = 60; blabel = "START MAZE" }
 
-let draw_lobby ~room_code ~players ~me ~host ~any_no_video ~solo ~mouse =
+let draw_lobby ~room_code ~players ~me ~host ~any_no_video ~solo ~mouse ~peer_cursors =
   clear ();
   ignore (chip 40 (Theme.screen_h - 64) room_code);
   if not solo then
@@ -526,7 +541,20 @@ let draw_lobby ~room_code ~players ~me ~host ~any_no_video ~solo ~mouse =
       (lobby_start_btn.by + 30) "HOST STARTS THE MAZE";
   text_centered ink_soft ~scale:Theme.scale_small cx 130
     (if solo then "IT'S JUST YOU AND THE WALLS. ARM A PRANK FOR FUTURE-YOU, THEN START."
-     else "START UNLOCKS WHEN EVERYONE IS READY. SHARE THE CODE - MAZE SCALES TO 1-4.")
+     else "START UNLOCKS WHEN EVERYONE IS READY. SHARE THE CODE - MAZE SCALES TO 1-4.");
+  (* live peer cursors on top: a small labeled dot in each player's color.
+     Looked up in [players] so a departed player (dropped from the roster)
+     stops drawing even if a stale position lingers. *)
+  List.iter
+    (fun (pid, x, y) ->
+      match List.find_opt (fun (p : Protocol.player_info) -> p.pid = pid) players with
+      | Some { chr = Some chr; pname; _ } ->
+        let dx = int_of_float x and dy = int_of_float y in
+        fill_circle ink dx dy 7;
+        fill_circle (char_color chr) dx dy 5;
+        text_centered (char_color chr) ~scale:Theme.scale_small dx (dy + 18) pname
+      | _ -> ())
+    peer_cursors
 
 (* S2 Prank setup *)
 let prank_back_btn = { bx = 40; by = 40; bw = 180; bh = 60; blabel = "BACK" }

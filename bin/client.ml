@@ -68,13 +68,19 @@ type model = {
   (* video receive assembly: owner -> buffer + meta *)
   vid_rx : (int, Buffer.t * string * int * string) Hashtbl.t;
   mutable last_button : bool;
+  (* live lobby cursors: OTHER players' latest mouse (pid, x, y), plus our own
+     send throttle so we don't spam an unchanged position *)
+  mutable lobby_cursors : (int * float * float) list;
+  mutable last_lobby_send : float;
+  mutable last_lobby_mouse : int * int;
 }
 
 let m =
   { screen = Game_state.Title; conn = Offline; name = ""; code_input = "";
     focus_code = false; status = ""; my_pid = 0; room_code = ""; players = [];
     host = 0; toast = None; game = None; prank = Prank.create_store (); prank_input = "";
-    upload_chunks = []; upload_total = 0; vid_rx = Hashtbl.create 2; last_button = false }
+    upload_chunks = []; upload_total = 0; vid_rx = Hashtbl.create 2; last_button = false;
+    lobby_cursors = []; last_lobby_send = 0.; last_lobby_mouse = (-1, -1) }
 
 let now () = Unix.gettimeofday ()
 let toast ?(error = false) text = m.toast <- Some (text, error, now ())
@@ -251,6 +257,9 @@ let handle_msg (msg : Protocol.msg) =
   | Protocol.Lobby_state { players; host } ->
     m.players <- players;
     m.host <- host
+  | Protocol.Lobby_cursors { cursors } ->
+    (* keep only the other players; ours is drawn from the live pointer *)
+    m.lobby_cursors <- List.filter (fun (pid, _, _) -> pid <> m.my_pid) cursors
   | Protocol.Toast { error; text } -> toast ~error text
   | Protocol.Vid_meta { owner; fname; size; md5 } ->
     Hashtbl.replace m.vid_rx owner (Buffer.create size, fname, size, md5)
@@ -544,7 +553,7 @@ let step_playing g =
     if (not me_finished) && g.engaged then begin
       let in_grace = Collision.in_spawn_safe g.maze ~player:g.my_section g.cursor.pos in
       (if not in_grace then
-         match Collision.sweep g.maze ~gate_open:g.gate_open ~prev:g.cursor.prev ~pos:g.cursor.pos with
+         match Collision.sweep g.maze ~player:g.my_section ~gate_open:g.gate_open ~prev:g.cursor.prev ~pos:g.cursor.pos with
          | Some (_, p) -> local_loss g p
          | None ->
            (* survived this tick: log the closest shave for the clutch stat *)
@@ -580,6 +589,22 @@ let step_playing g =
     end;
     g.pings <- List.filter (fun (_, _, at) -> t -. at < 0.5) g.pings
   end
+
+(* Lobby: dribble our raw mouse to the room at ~30Hz so friends see our cursor
+   move. Inert offline (no peers) and skipped when the pointer hasn't moved. *)
+let step_lobby () =
+  match online () with
+  | None -> ()
+  | Some _ ->
+    let t = now () in
+    if t -. m.last_lobby_send >= 1. /. 30. then begin
+      let mx, my = Graphics.mouse_pos () in
+      if (mx, my) <> m.last_lobby_mouse then begin
+        m.last_lobby_send <- t;
+        m.last_lobby_mouse <- (mx, my);
+        send (Protocol.Lobby_mouse { x = float_of_int mx; y = float_of_int my })
+      end
+    end
 
 let handle_playing_click g pos =
   ignore pos;
@@ -673,6 +698,7 @@ let draw_current () =
     in
     Render.draw_lobby ~room_code:m.room_code ~players:m.players ~me:(Some m.my_pid) ~host:m.host
       ~any_no_video ~solo:(m.conn = Offline) ~mouse:(Graphics.mouse_pos ())
+      ~peer_cursors:m.lobby_cursors
   | Game_state.Prank_setup ->
     let uploading_pct =
       if m.upload_total > 0 && m.upload_chunks <> [] then
@@ -724,7 +750,7 @@ let draw_current () =
         List.map (fun (x, y, _, _, chr, kind) -> (x, y, chr, kind)) g.confetti
       in
       Render.draw_win ~n:g.n ~chars:g.chr_of_section ~time ~seed:g.seed
-        ~flavor:(Maze.flavor_name g.maze.flavor)
+        ~flavor:(Printf.sprintf "%s - %s" (Maze.flavor_name g.maze.flavor) (Maze.mode_name g.maze.mode))
         ~quip:(Game_state.pick_win_quip g.seed) ~stats:(fastest @ clutch @ gates)
         ~is_host:(is_host ()) ~confetti ~now:(now ())
     | None -> ())
@@ -778,8 +804,8 @@ let update_screen () =
       | Some g ->
         g.started_at <- now ();
         toast
-          (Printf.sprintf "MAZE #%04d: %s" (Maze.short_id g.seed)
-             (Maze.flavor_name g.maze.flavor))
+          (Printf.sprintf "MAZE #%04d: %s - %s" (Maze.short_id g.seed)
+             (Maze.flavor_name g.maze.flavor) (Maze.mode_name g.maze.mode))
       | None -> ());
       m.screen <- Game_state.Playing
     | Some _ -> ())
@@ -864,6 +890,7 @@ let smoke () =
   m.players <-
     [ { Protocol.pid = 0; pname = "AVA"; chr = Some 0; ready = true; vstatus = Protocol.No_video };
       { Protocol.pid = 1; pname = "BEN"; chr = Some 1; ready = false; vstatus = Protocol.Uploading 40 } ];
+  m.lobby_cursors <- [ (1, 760., 420.) ]; (* BEN's live lobby cursor, for the render path *)
   new_game ~seed:42L ~n:2 ~assignments:[ (0, 0); (1, 1) ];
   let g = Option.get m.game in
   g.started_at <- now ();
@@ -924,6 +951,7 @@ let () =
       last := t;
       pump_input ();
       drain_network ();
+      if m.screen = Game_state.Lobby then step_lobby ();
       (* fixed 60Hz physics steps, accumulator style *)
       while !acc >= tick do
         acc := !acc -. tick;

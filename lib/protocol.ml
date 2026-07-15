@@ -81,6 +81,10 @@ type msg =
   | Lobby_state of { players : player_info list; host : int }
   | Pick_char of { chr : int }
   | Set_ready of { ready : bool }
+  (* live lobby cursors: clients dribble their raw mouse; server fans the
+     whole room's positions back so everyone sees everyone move *)
+  | Lobby_mouse of { x : float; y : float }
+  | Lobby_cursors of { cursors : (int * float * float) list }
   (* video transfer (C->S upload, then S->C fan-out with owner set) *)
   | Vid_meta of { owner : int; fname : string; size : int; md5 : string }
   | Vid_data of { owner : int; data_b64 : string }
@@ -153,6 +157,10 @@ let to_json = function
     tag "lobby" [ ("players", `List (List.map player_to_json players)); ("host", `Int host) ]
   | Pick_char { chr } -> tag "pick" [ ("chr", `Int chr) ]
   | Set_ready { ready } -> tag "ready" [ ("ready", `Bool ready) ]
+  | Lobby_mouse { x; y } -> tag "lobby_mouse" [ ("x", `Float x); ("y", `Float y) ]
+  | Lobby_cursors { cursors } ->
+    tag "lobby_cursors"
+      [ ("c", `List (List.map (fun (p, x, y) -> `List [ `Int p; `Float x; `Float y ]) cursors)) ]
   | Vid_meta { owner; fname; size; md5 } ->
     tag "vid_meta"
       [ ("owner", `Int owner); ("name", `String fname); ("size", `Int size);
@@ -213,6 +221,14 @@ let of_json j =
         host = j |> member "host" |> to_int }
   | "pick" -> Pick_char { chr = j |> member "chr" |> to_int }
   | "ready" -> Set_ready { ready = j |> member "ready" |> to_bool }
+  | "lobby_mouse" -> Lobby_mouse { x = num (j |> member "x"); y = num (j |> member "y") }
+  | "lobby_cursors" ->
+    Lobby_cursors
+      { cursors =
+          j |> member "c" |> to_list
+          |> List.map (function
+               | `List [ `Int p; x; y ] -> (p, num x, num y)
+               | x -> raise (Type_error ("lobby_cursors", x))) }
   | "vid_meta" ->
     Vid_meta
       { owner = j |> member "owner" |> to_int; fname = j |> member "name" |> to_string;

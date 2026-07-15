@@ -99,4 +99,42 @@ let () =
     Hashtbl.replace seen (Maze.generate ~seed:(Int64.of_int (i * 17)) ~n:1).Maze.flavor ()
   done;
   check "all 3 flavors occur across seeds" (Hashtbl.length seen = 3);
+  (* both room topologies occur for N>=2, and every shared labyrinth is
+     solvable in dependency order (its route-unique gates never trap a peer) *)
+  List.iter
+    (fun n ->
+      let modes = Hashtbl.create 2 in
+      for i = 0 to 79 do
+        let m = Maze.generate ~seed:(Int64.of_int (i * 31)) ~n in
+        Hashtbl.replace modes m.Maze.mode ();
+        if m.Maze.mode = Maze.Shared then begin
+          check (Printf.sprintf "shared solvable n=%d i=%d" n i)
+            (Maze.solvable m.sections m.gates);
+          let s0 = m.sections.(0) in
+          check "shared: everyone spawns at one cell"
+            (Array.for_all (fun (s : Maze.section) -> s.spawn = s0.spawn) m.sections);
+          check "shared: one shared grid"
+            (Array.for_all (fun (s : Maze.section) -> s.grid == s0.grid) m.sections)
+        end
+      done;
+      check (Printf.sprintf "n=%d both room topologies occur" n)
+        (Hashtbl.length modes = 2))
+    [ 2; 3; 4 ];
+  (* pinches: the narrowed gap centre stays walkable, and long mazes get one *)
+  let saw_pinch = ref false in
+  List.iter
+    (fun seed ->
+      List.iter
+        (fun n ->
+          let m = Maze.generate ~seed ~n in
+          if Array.length m.Maze.pinches > 0 then saw_pinch := true;
+          Array.iter
+            (fun (p : Maze.rect) ->
+              let cx = float_of_int p.x +. (float_of_int p.w /. 2.) in
+              let cy = float_of_int p.y +. (float_of_int p.h /. 2.) in
+              check "pinch gap centre walkable" (not (Collision.hits_wall_at m (cx, cy))))
+            m.Maze.pinches)
+        [ 1; 2; 3; 4 ])
+    [ 1L; 7L; 42L; 99L; 123456789L ];
+  check "pinches occur" !saw_pinch;
   print_endline "test_maze: all passed"

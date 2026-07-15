@@ -36,6 +36,8 @@ let () =
           host = 0 };
       Pick_char { chr = 3 };
       Set_ready { ready = true };
+      Lobby_mouse { x = 320.5; y = 480. };
+      Lobby_cursors { cursors = [ (0, 12.5, 700.); (2, 900., 15.25) ] };
       Vid_meta { owner = 1; fname = "prank.webm"; size = 123456; md5 = "d41d8cd98f00b204e9800998ecf8427e" };
       Vid_data { owner = 1; data_b64 = Protocol.b64_encode "hello\x00\xffworld" };
       Vid_done { owner = 1 };
