@@ -76,6 +76,12 @@ let choose_file () =
 let has_picker () =
   command_exists "zenity" || command_exists "kdialog" || command_exists "osascript"
 
+(* Size of [owner]'s stored video in MB, for the prank-setup row label. *)
+let size_mb (store : (int, stored) Hashtbl.t) owner =
+  match Hashtbl.find_opt store owner with
+  | Some s -> ( try Some (float_of_int (Unix.stat s.path).Unix.st_size /. 1_000_000.) with _ -> None)
+  | None -> None
+
 let validate path =
   if not (Sys.file_exists path) then Error "FILE NOT FOUND"
   else

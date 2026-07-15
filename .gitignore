@@ -1,1 +1,4 @@
 _build/
+# local prank videos dropped in for testing — never commit media
+*.mp4
+*.webm

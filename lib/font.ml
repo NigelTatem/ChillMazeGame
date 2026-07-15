@@ -62,6 +62,11 @@ let glyph c =
   | '_' -> [| "....."; "....."; "....."; "....."; "....."; "....."; "XXXXX" |]
   | _ -> blank
 
+(* Is the glyph pixel at (col, row) lit? Out-of-bounds = unlit. Used by the
+   renderer to round only OUTER pixel corners (neighbors keep seams solid). *)
+let lit c ~col ~row =
+  col >= 0 && col < cols && row >= 0 && row < rows && (glyph c).(row).[col] = 'X'
+
 (* Iterate lit pixels of [text]: callback gets the character index and the
    (col, row) of each lit pixel, row 0 = top. Renderer does the scaling. *)
 let iter_pixels text f =

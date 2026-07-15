@@ -50,6 +50,30 @@ let dashed_circle color cx cy r =
   done;
   Graphics.set_line_width 1
 
+(* Dashed outline along a closed polygon, same stroke style as dashed_circle. *)
+let dashed_poly color pts =
+  Graphics.set_color color;
+  Graphics.set_line_width 2;
+  let dash = 6. and gap = 5. in
+  let n = Array.length pts in
+  for i = 0 to n - 1 do
+    let x0, y0 = pts.(i) and x1, y1 = pts.((i + 1) mod n) in
+    let fx0 = float_of_int x0 and fy0 = float_of_int y0 in
+    let dx = float_of_int (x1 - x0) and dy = float_of_int (y1 - y0) in
+    let len = sqrt ((dx *. dx) +. (dy *. dy)) in
+    if len > 0. then begin
+      let ux = dx /. len and uy = dy /. len in
+      let d = ref 0. in
+      while !d < len do
+        let e = min len (!d +. dash) in
+        Graphics.moveto (int_of_float (fx0 +. (ux *. !d))) (int_of_float (fy0 +. (uy *. !d)));
+        Graphics.lineto (int_of_float (fx0 +. (ux *. e))) (int_of_float (fy0 +. (uy *. e)));
+        d := !d +. dash +. gap
+      done
+    end
+  done;
+  Graphics.set_line_width 1
+
 let fill_triangle color (x1, y1) (x2, y2) (x3, y3) =
   Graphics.set_color color;
   Graphics.fill_poly [| (x1, y1); (x2, y2); (x3, y3) |]
@@ -71,18 +95,41 @@ let checker_dither (r : Maze.rect) =
 (* ---- bitmap text ------------------------------------------------------------ *)
 
 (* Draw [text] with bottom-left corner at (x, y). [shear] fakes the -3 degree
-   slam rotation: each pixel row shifts horizontally as y rises. *)
-let text ?(shear = 0.) color ~scale x y s =
+   slam rotation: each pixel row shifts horizontally as y rises.
+   [bg]: per the handoff, big type (scale >= 4) gets its OUTER pixel corners
+   rounded "for the bubbly feel" — corners are knocked back to the given
+   background color wherever both orthogonal neighbors are unlit. *)
+let text ?(shear = 0.) ?bg color ~scale x y s =
+  let pixel_at ~i ~col ~row =
+    let py = y + ((Font.rows - 1 - row) * scale) in
+    let dx = int_of_float (shear *. float_of_int (py - y)) in
+    let px = x + (((i * Font.advance) + col) * scale) + dx in
+    (px, py)
+  in
   Graphics.set_color color;
   Font.iter_pixels s (fun ~i ~col ~row ->
-      let py = y + ((Font.rows - 1 - row) * scale) in
-      let dx = int_of_float (shear *. float_of_int (py - y)) in
-      let px = x + (((i * Font.advance) + col) * scale) + dx in
-      Graphics.fill_rect px py scale scale)
+      let px, py = pixel_at ~i ~col ~row in
+      Graphics.fill_rect px py scale scale);
+  match bg with
+  | Some bgc when scale >= 4 ->
+    Graphics.set_color bgc;
+    (* "rounded 1px corners": a subtle nick — scale/4 erodes diagonals *)
+    let r = max 1 (scale / 6) in
+    Font.iter_pixels s (fun ~i ~col ~row ->
+        let px, py = pixel_at ~i ~col ~row in
+        let c = s.[i] in
+        let l = Font.lit c ~col:(col - 1) ~row and rt = Font.lit c ~col:(col + 1) ~row in
+        (* row 0 is the glyph's top; py grows upward on screen *)
+        let up = Font.lit c ~col ~row:(row - 1) and dn = Font.lit c ~col ~row:(row + 1) in
+        if (not l) && not up then Graphics.fill_rect px (py + scale - r) r r;
+        if (not rt) && not up then Graphics.fill_rect (px + scale - r) (py + scale - r) r r;
+        if (not l) && not dn then Graphics.fill_rect px py r r;
+        if (not rt) && not dn then Graphics.fill_rect (px + scale - r) py r r)
+  | _ -> ()
 
-let text_centered ?shear color ~scale cx cy s =
+let text_centered ?shear ?bg color ~scale cx cy s =
   let w = Font.text_width ~scale s and h = Font.text_height ~scale in
-  text ?shear color ~scale (cx - (w / 2)) (cy - (h / 2)) s
+  text ?shear ?bg color ~scale (cx - (w / 2)) (cy - (h / 2)) s
 
 (* ---- widgets ----------------------------------------------------------------- *)
 
@@ -133,7 +180,18 @@ let mascot ?(size = 12) ?(ghost = false) ~chr cx cy =
   | Theme.Diamond ->
     if not ghost then fill_diamond outline cx cy (s + 4);
     fill_diamond color cx cy s);
-  if ghost then dashed_circle ink_soft cx cy (s + 2)
+  if ghost then begin
+    (* dashed outline matches the character's shape, not just a circle *)
+    let g = s + 2 in
+    match c.shape with
+    | Theme.Circle -> dashed_circle ink_soft cx cy g
+    | Theme.RoundSquare ->
+      dashed_poly ink_soft [| (cx - g, cy - g); (cx + g, cy - g); (cx + g, cy + g); (cx - g, cy + g) |]
+    | Theme.Triangle ->
+      dashed_poly ink_soft [| (cx, cy + g + 2); (cx - g - 2, cy - g); (cx + g + 2, cy - g) |]
+    | Theme.Diamond ->
+      dashed_poly ink_soft [| (cx, cy + g + 2); (cx + g + 2, cy); (cx, cy - g - 2); (cx - g - 2, cy) |]
+  end
   else begin
     (* face: 2 ink dot eyes + small arc smile *)
     Graphics.set_color ink;
@@ -154,7 +212,8 @@ let draw_maze_base (m : Maze.t) ~dim_sections =
   Array.iter (fun (r : Maze.rect) -> Graphics.set_color ink; Graphics.fill_rect r.x r.y r.w r.h) m.dividers;
   Array.iter
     (fun (r : Maze.rect) ->
-      outlined_round_rect ~fill:wall_fill ~outline:ink ~t:2 r.x r.y r.w r.h Maze.corner_radius)
+      (* 3px ink outline per the handoff's shape rules (interactive weight) *)
+      outlined_round_rect ~fill:wall_fill ~outline:ink ~t:3 r.x r.y r.w r.h Maze.corner_radius)
     m.walls
 
 (* [keys] = per-section key collected; a goal stays "locked" (tint + dashed
@@ -308,7 +367,7 @@ let draw_hud ~room_code ~players ~statuses ~elapsed =
       text ink ~scale (!x + 32) (hud_y + 32) label;
       x := !x + w + 10)
     (List.combine players statuses);
-  text_centered ink ~scale:Theme.scale_title (Theme.screen_w - 120) (hud_y + 40)
+  text_centered ~bg:paper_dim ink ~scale:Theme.scale_title (Theme.screen_w - 120) (hud_y + 40)
     (Game_state.fmt_time elapsed)
 
 (* ---- screens ------------------------------------------------------------------- *)
@@ -348,7 +407,7 @@ let draw_title ~name ~code ~focus_code ~status ~time =
   clear ();
   (* logo wobbles: shear flips every 0.8s, stepped (no easing) *)
   let sh = if int_of_float (time /. 0.8) mod 2 = 0 then 0.05 else -0.03 in
-  text_centered ~shear:sh ink ~scale:Theme.scale_slam cx 620 "STEADY!";
+  text_centered ~shear:sh ~bg:paper ink ~scale:Theme.scale_slam cx 620 "STEADY!";
   text_centered ink_soft ~scale:Theme.scale_small cx 540 (Game_state.tagline_at time);
   (* the four mascots bob in a row under the tagline *)
   for i = 0 to 3 do
@@ -378,7 +437,7 @@ let lobby_ready_btn = { bx = 340; by = 40; bw = 200; bh = 60; blabel = "READY" }
 let lobby_start_btn = { bx = Theme.screen_w - 320; by = 40; bw = 280; bh = 60; blabel = "START MAZE" }
 let lobby_copy_btn = { bx = 320; by = Theme.screen_h - 64; bw = 180; bh = 48; blabel = "COPY CODE" }
 
-let draw_lobby ~room_code ~players ~me ~host ~any_no_video ~solo =
+let draw_lobby ~room_code ~players ~me ~host ~any_no_video ~solo ~mouse =
   clear ();
   ignore (chip 40 (Theme.screen_h - 64) room_code);
   if not solo then draw_button ~scale:Theme.scale_small Secondary lobby_copy_btn;
@@ -386,9 +445,10 @@ let draw_lobby ~room_code ~players ~me ~host ~any_no_video ~solo =
   text (if joined = 4 then poppy else ink) ~scale:Theme.scale_label (Theme.screen_w - 260)
     (Theme.screen_h - 52)
     (if solo then "SOLO RUN" else Printf.sprintf "%d/4 JOINED" joined);
-  (* character cards *)
+  (* character cards; hovering lifts the card 4px (redraw offset, no easing) *)
   for i = 0 to 3 do
-    let card = lobby_card i in
+    let base = lobby_card i in
+    let card = if button_hit base mouse then { base with by = base.by + 4 } else base in
     let owner = List.find_opt (fun (p : Protocol.player_info) -> p.chr = Some i) players in
     (match owner with
     | Some p ->
@@ -471,9 +531,9 @@ let draw_lobby ~room_code ~players ~me ~host ~any_no_video ~solo =
 let prank_back_btn = { bx = 40; by = 40; bw = 180; bh = 60; blabel = "BACK" }
 let prank_action_btn ~row = { bx = Theme.screen_w - 320; by = 560 - (row * 110); bw = 280; bh = 56; blabel = "" }
 
-let draw_prank_setup ~players ~me ~path_input ~uploading_pct =
+let draw_prank_setup ~players ~me ~path_input ~uploading_pct ~my_size_mb =
   clear ();
-  text_centered ink ~scale:Theme.scale_title cx (Theme.screen_h - 60) "PRANK SETUP";
+  text_centered ~bg:paper ink ~scale:Theme.scale_title cx (Theme.screen_h - 60) "PRANK SETUP";
   text_centered ink_soft ~scale:Theme.scale_small cx (Theme.screen_h - 110)
     "ANYONE TOUCHES A WALL: EVERYONE WATCHES. CHOOSE WISELY.";
   List.iteri
@@ -488,7 +548,12 @@ let draw_prank_setup ~players ~me ~path_input ~uploading_pct =
         match p.vstatus with
         | Protocol.No_video -> "+ ADD A VIDEO (OR KEEP THE DEFAULT)"
         | Protocol.Uploading pct -> Printf.sprintf "UPLOADING... %d%%" pct
-        | Protocol.Has_video f when Some p.pid = me -> Printf.sprintf "%s - SENT TO ALL" f
+        | Protocol.Has_video f when Some p.pid = me ->
+          (* your own row names the file (+ size); others only see status *)
+          let size =
+            match my_size_mb with Some mb -> Printf.sprintf " (%.1fMB)" mb | None -> ""
+          in
+          Printf.sprintf "%s%s - SENT TO ALL" f size
         | Protocol.Has_video _ -> "SENT TO ALL" (* others' files are never shown *)
         | Protocol.Default_video -> "DEFAULT - AIRHORN_BABY.MP4"
       in
@@ -536,7 +601,7 @@ let draw_win ~n ~chars ~time ~seed ~flavor ~quip ~stats ~is_host ~confetti ~now 
         Graphics.fill_rect xi yi 10 10
       | _ -> fill_diamond (char_color chr) xi yi 7)
     confetti;
-  text_centered ~shear:0.05 ink ~scale:Theme.scale_slam cx 560 "ESCAPED!!";
+  text_centered ~shear:0.05 ~bg:paper ink ~scale:Theme.scale_slam cx 560 "ESCAPED!!";
   text_centered ink_soft ~scale:Theme.scale_label cx 460
     (Printf.sprintf "ALL %d MADE IT. %s. MAZE #%04d (%s)" n (Game_state.fmt_time time)
        (Maze.short_id seed) flavor);
@@ -560,11 +625,16 @@ let draw_win ~n ~chars ~time ~seed ~flavor ~quip ~stats ~is_host ~confetti ~now 
   else text_centered ink_soft ~scale:Theme.scale_label cx 130 "WAITING FOR HOST..."
 
 (* S6 beat 1: loss slam. [culprit] = character (for the chip color),
-   [name] = the player's nickname. *)
-let draw_loss_slam ~culprit ~name ~shake =
+   [name] = the player's nickname. Per the handoff, the headline slams in at
+   x3 scale and steps down to x1 over 4 frames (stepped, no easing). *)
+let draw_loss_slam ~culprit ~name ~shake ~elapsed =
   clear ~color:ink ();
   let ox, oy = shake in
-  text_centered ~shear:(-0.06) paper ~scale:Theme.scale_slam (cx + ox) (450 + oy) "YOU LOST!!";
+  let frame = int_of_float (elapsed *. 60.) in
+  (* x3 would overflow the window ("YOU LOST!!" at x24 is 1440px) — cap the
+     first frame at the widest scale that still fits *)
+  let scale = if frame > 3 then Theme.scale_slam else [| 20; 14; 11; 9 |].(min 3 frame) in
+  text_centered ~shear:(-0.06) ~bg:ink paper ~scale (cx + ox) (450 + oy) "YOU LOST!!";
   let label = Printf.sprintf "%s TOUCHED A WALL" name in
   let w = Font.text_width ~scale:Theme.scale_label label + 40 in
   fill_round_rect (char_color culprit) (cx - (w / 2) + ox) (300 + oy) w 50 25;
@@ -578,12 +648,14 @@ type blame_row = { br_chr : int; br_name : string; br_line : string; br_culprit 
 
 let draw_blame ~rows ~quip ~is_host =
   clear ();
-  text_centered ink ~scale:Theme.scale_title cx (Theme.screen_h - 80) "THE BLAME REPORT";
+  text_centered ~bg:paper ink ~scale:Theme.scale_title cx (Theme.screen_h - 80) "THE BLAME REPORT";
   List.iteri
     (fun i r ->
       let y = 560 - (i * 100) in
       let bg = if r.br_culprit then char_tint50 r.br_chr else paper in
-      outlined_round_rect ~fill:bg ~outline:ink ~t:2 100 y (Theme.screen_w - 200) 80 16;
+      (* culprit row: their tint + a heavier outline, per the handoff *)
+      outlined_round_rect ~fill:bg ~outline:ink ~t:(if r.br_culprit then 4 else 2) 100 y
+        (Theme.screen_w - 200) 80 16;
       mascot ~size:16 ~chr:r.br_chr 150 (y + 40);
       text ink ~scale:Theme.scale_label 200 (y + 30) r.br_name;
       text (if r.br_culprit then ink else ink_soft) ~scale:Theme.scale_small 520 (y + 32) r.br_line)
@@ -605,7 +677,7 @@ let draw_countdown_overlay label ~beat_elapsed =
   let h = Font.text_height ~scale + 60 in
   let y = (Theme.screen_h / 2) - (h / 2) in
   outlined_round_rect ~fill:paper ~outline:ink ~t:4 (cx - (w / 2)) y w h (h / 2);
-  text_centered ink ~scale cx (Theme.screen_h / 2) label
+  text_centered ~bg:paper ink ~scale cx (Theme.screen_h / 2) label
 
 (* GO!! flashes over the maze the instant control unlocks — the race is on. *)
 let draw_go_flash ~elapsed =
@@ -622,7 +694,7 @@ let draw_go_flash ~elapsed =
   let h = Font.text_height ~scale + 70 in
   let y = (Theme.screen_h / 2) - (h / 2) + oy in
   outlined_round_rect ~fill:poppy ~outline:ink ~t:4 (cx - (w / 2) + ox) y w h (h / 2);
-  text_centered ~shear:(-0.06) paper ~scale (cx + ox) ((Theme.screen_h / 2) + oy) label
+  text_centered ~shear:(-0.06) ~bg:poppy paper ~scale (cx + ox) ((Theme.screen_h / 2) + oy) label
 
 (* Shown while the cursor is pinned at spawn, waiting for the mouse. *)
 let draw_engage_hint (sx, sy) ~name ~now =

@@ -27,6 +27,7 @@ type game = {
   mutable engaged : bool; (* cursor pinned to spawn until the mouse comes to it *)
   mutable key_got : bool; (* my key pickup; others' are cosmetic *)
   mutable last_key_hint : float;
+  mutable clutch : float; (* smallest wall clearance survived, px *)
   mutable trail : (float * float) list;
   mutable last_trail : float;
   gate_open : bool array;
@@ -82,6 +83,7 @@ let host_arg = ref "127.0.0.1"
 let port_arg = ref 7777
 let offline_arg = ref false
 let smoke_arg = ref false
+let at_arg = ref "" (* "x,y" window position — handy on WM-less displays *)
 
 let online () = match m.conn with Online c when not c.Net.closed -> Some c | _ -> None
 let send msg = match online () with Some c -> Net.send c msg | None -> ()
@@ -131,7 +133,8 @@ let new_game ~seed ~n ~assignments =
   let g =
     { maze; seed; n; my_section = !my_section; chr_of_section; name_of_section; pid_of_section;
       cursor = Physics.at maze.sections.(!my_section).spawn;
-      engaged = false; key_got = false; last_key_hint = 0.; trail = []; last_trail = 0.;
+      engaged = false; key_got = false; last_key_hint = 0.; clutch = infinity;
+      trail = []; last_trail = 0.;
       gate_open = Array.make (Array.length maze.gates) false;
       opened_at = Array.make (Array.length maze.gates) 0.;
       remote = []; finished = Array.make n false; finish_times = Array.make n 0.;
@@ -412,8 +415,13 @@ let handle_lobby_click pos =
   (match List.find_index (fun i -> Render.button_hit (Render.lobby_card i) pos) [ 0; 1; 2; 3 ] with
   | Some i ->
     if solo then begin
+      (* swapping character clears ready, per the handoff's lobby rules *)
+      let swapped = match my_player () with Some p -> p.chr <> Some i | None -> true in
       m.players <-
-        List.map (fun (p : Protocol.player_info) -> { p with chr = Some i }) m.players;
+        List.map
+          (fun (p : Protocol.player_info) ->
+            { p with chr = Some i; ready = (p.ready && not swapped) })
+          m.players;
       toast (Printf.sprintf "%s IT IS. LOOKING SHARP." (Theme.character i).cname)
     end
     else send (Protocol.Pick_char { chr = i })
@@ -511,7 +519,9 @@ let step_playing g =
       (if not in_grace then
          match Collision.sweep g.maze ~gate_open:g.gate_open ~prev:g.cursor.prev ~pos:g.cursor.pos with
          | Some (_, p) -> local_loss g p
-         | None -> ());
+         | None ->
+           (* survived this tick: log the closest shave for the clutch stat *)
+           g.clutch <- Float.min g.clutch (Collision.clearance g.maze g.cursor.pos));
       if (not g.key_got) && Collision.at_key g.maze ~player:g.my_section g.cursor.pos then begin
         g.key_got <- true;
         toast "KEY GET! NOW THE GOAL. GENTLY."
@@ -635,7 +645,7 @@ let draw_current () =
       List.exists (fun (p : Protocol.player_info) -> p.vstatus = Protocol.No_video) m.players
     in
     Render.draw_lobby ~room_code:m.room_code ~players:m.players ~me:(Some m.my_pid) ~host:m.host
-      ~any_no_video ~solo:(m.conn = Offline)
+      ~any_no_video ~solo:(m.conn = Offline) ~mouse:(Graphics.mouse_pos ())
   | Game_state.Prank_setup ->
     let uploading_pct =
       if m.upload_total > 0 && m.upload_chunks <> [] then
@@ -643,7 +653,7 @@ let draw_current () =
       else None
     in
     Render.draw_prank_setup ~players:m.players ~me:(Some m.my_pid) ~path_input:m.prank_input
-      ~uploading_pct
+      ~uploading_pct ~my_size_mb:(Prank.size_mb m.prank m.my_pid)
   | Game_state.Countdown t0 ->
     (match m.game with
     | Some g ->
@@ -673,14 +683,23 @@ let draw_current () =
           [ Printf.sprintf "FASTEST - %s %s" g.name_of_section.(s) (Game_state.fmt_time t) ]
         | _ -> []
       in
+      (* clutch = smallest wall clearance survived; only my own run is
+         measured locally, so name it only when that's unambiguous (solo) *)
+      let clutch =
+        if g.clutch = infinity then []
+        else
+          [ Printf.sprintf "CLUTCH - %s %dPX TO SPARE"
+              (if g.n = 1 then g.name_of_section.(g.my_section) else "YOU")
+              (max 0 (int_of_float (Float.round g.clutch))) ]
+      in
       let gates = [ Printf.sprintf "GATES OPENED - %d" (Array.length g.maze.gates) ] in
       let confetti =
         List.map (fun (x, y, _, _, chr, kind) -> (x, y, chr, kind)) g.confetti
       in
       Render.draw_win ~n:g.n ~chars:g.chr_of_section ~time ~seed:g.seed
         ~flavor:(Maze.flavor_name g.maze.flavor)
-        ~quip:(Game_state.pick_win_quip g.seed) ~stats:(fastest @ gates) ~is_host:(is_host ())
-        ~confetti ~now:(now ())
+        ~quip:(Game_state.pick_win_quip g.seed) ~stats:(fastest @ clutch @ gates)
+        ~is_host:(is_host ()) ~confetti ~now:(now ())
     | None -> ())
   | Game_state.Loss_slam t0 ->
     (match m.game with
@@ -693,7 +712,7 @@ let draw_current () =
         else (0, 0)
       in
       Render.draw_loss_slam ~culprit:g.chr_of_section.(culprit)
-        ~name:g.name_of_section.(culprit) ~shake
+        ~name:g.name_of_section.(culprit) ~shake ~elapsed:(now () -. t0)
     | None -> ())
   | Game_state.Loss_video -> () (* Prank.play draws synchronously in update *)
   | Game_state.Blame_report ->
@@ -850,10 +869,16 @@ let () =
       ("--host", Arg.Set_string host_arg, "server host (default 127.0.0.1)");
       ("--port", Arg.Set_int port_arg, "server port (default 7777)");
       ("--name", Arg.String (fun s -> m.name <- String.uppercase_ascii s), "nickname");
+      ("--at", Arg.Set_string at_arg, "window position as x,y (for WM-less displays)");
       ("--smoke", Arg.Set smoke_arg, "draw all screens once and exit") ]
   in
   Arg.parse args (fun _ -> ()) "steady client";
-  Graphics.open_graph (Printf.sprintf " %dx%d" Theme.screen_w Theme.screen_h);
+  let position =
+    match String.split_on_char ',' !at_arg with
+    | [ x; y ] -> ( try Printf.sprintf "+%d+%d" (int_of_string x) (int_of_string y) with _ -> "")
+    | _ -> ""
+  in
+  Graphics.open_graph (Printf.sprintf " %dx%d%s" Theme.screen_w Theme.screen_h position);
   Graphics.set_window_title "STEADY!";
   Graphics.auto_synchronize false;
   if !smoke_arg then smoke ()

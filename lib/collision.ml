@@ -64,6 +64,13 @@ let in_spawn_safe (maze : Maze.t) ~player (px, py) =
   let dx = px -. sx and dy = py -. sy in
   sqrt ((dx *. dx) +. (dy *. dy)) < Maze.spawn_safe_radius
 
+(* Signed clearance in px between the cursor's edge and the nearest wall —
+   the "clutch" stat: smallest clearance survived. *)
+let clearance (maze : Maze.t) p =
+  let walls = Array.fold_left (fun a r -> Float.min a (dist_to_round_rect p r)) infinity maze.Maze.walls in
+  let divs = Array.fold_left (fun a r -> Float.min a (dist_to_rect p r)) infinity maze.Maze.dividers in
+  Float.min walls divs -. Physics.hitbox_radius
+
 let at_key (maze : Maze.t) ~player (px, py) =
   let kx, ky = maze.sections.(player).key in
   let dx = px -. kx and dy = py -. ky in
