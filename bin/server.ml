@@ -49,6 +49,10 @@ type room = {
   videos : (int, video) Hashtbl.t;
   mutable phase : phase;
   mutable last_cursor_broadcast : float;
+  (* skip-vote session for the prank video currently playing on clients;
+     round = 0 means no video is in play (votes are dropped) *)
+  mutable skip_round : int;
+  mutable skip_voters : int list;
 }
 
 let rooms : (string, room) Hashtbl.t = Hashtbl.create 4
@@ -110,6 +114,8 @@ let start_game room =
       { maze; seed; started_at = now () +. countdown; section_of;
         gate_open = Array.make (Array.length maze.gates) false;
         paused = false; pause_retry = 0 };
+  room.skip_round <- 0;
+  room.skip_voters <- [];
   broadcast room (Protocol.Start { seed; n; assignments });
   log "[%s] game start: seed=%Ld n=%d" room.code seed n
 
@@ -171,7 +177,24 @@ let handle_loss room c g (x, y) =
   let video_owner = pick_video_owner room ~culprit:c.pid in
   broadcast room (Protocol.Loss_all { culprit = c.pid; video_owner; t });
   log "[%s] LOSS: culprit=%d (%s)" room.code c.pid c.name;
+  (* fresh skip-vote session: clients are about to start watching the prank *)
+  room.skip_round <- room.skip_round + 1;
+  room.skip_voters <- [];
   end_round room
+
+(* One vote per player per round; majority (>half of connected players)
+   ends the video for everyone via Skip_now. *)
+let handle_vote_skip room c =
+  if room.skip_round > 0 && not (List.mem c.pid room.skip_voters) then begin
+    room.skip_voters <- c.pid :: room.skip_voters;
+    let needed = (Hashtbl.length room.clients / 2) + 1 in
+    let count = List.length room.skip_voters in
+    broadcast room (Protocol.Skip_tally { count; needed });
+    if count >= needed then begin
+      broadcast room Protocol.Skip_now;
+      room.skip_round <- 0 (* consumed: stray late votes this round are dropped *)
+    end
+  end
 
 let handle_msg room c (msg : Protocol.msg) =
   match (msg, room.phase) with
@@ -240,8 +263,10 @@ let handle_msg room c (msg : Protocol.msg) =
       Net.send c.conn (Protocol.Toast { error = true; text = "START UNLOCKS WHEN EVERYONE IS READY" })
     else start_game room
   | Protocol.Request_lobby, Lobby -> if c.pid = host_pid room then broadcast room Protocol.To_lobby
+  | Protocol.Vote_skip, Lobby -> handle_vote_skip room c
   | Protocol.Cursor { x; y }, Playing _ -> c.cursor <- (x, y)
   | Protocol.Finish, Playing g -> handle_finish room c g
+  | Protocol.Key_get, Playing _ -> broadcast room (Protocol.Key_got { player = c.pid })
   | Protocol.Loss { x; y }, Playing g -> handle_loss room c g (x, y)
   | Protocol.Ping_emote { x; y }, Playing _ ->
     if now () -. c.last_ping_emote >= 1.0 then begin
@@ -311,7 +336,7 @@ let admit_to room conn ~name =
 let open_room code =
   let room =
     { code; clients = Hashtbl.create 4; videos = Hashtbl.create 4;
-      phase = Lobby; last_cursor_broadcast = 0. }
+      phase = Lobby; last_cursor_broadcast = 0.; skip_round = 0; skip_voters = [] }
   in
   Hashtbl.replace rooms code room;
   log "[%s] room opened" code;

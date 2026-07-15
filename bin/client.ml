@@ -25,7 +25,8 @@ type game = {
   pid_of_section : int array;
   mutable cursor : Physics.cursor;
   mutable engaged : bool; (* cursor pinned to spawn until the mouse comes to it *)
-  mutable key_got : bool; (* my key pickup; others' are cosmetic *)
+  mutable key_got : bool; (* my key pickup, for instant local feedback *)
+  key_got_of : bool array; (* per section, synced via Key_got broadcasts *)
   mutable last_key_hint : float;
   mutable clutch : float; (* smallest wall clearance survived, px *)
   mutable trail : (float * float) list;
@@ -137,7 +138,8 @@ let new_game ~seed ~n ~assignments =
   let g =
     { maze; seed; n; my_section = !my_section; chr_of_section; name_of_section; pid_of_section;
       cursor = Physics.at maze.sections.(!my_section).spawn;
-      engaged = false; key_got = false; last_key_hint = 0.; clutch = infinity;
+      engaged = false; key_got = false; key_got_of = Array.make n false; last_key_hint = 0.;
+      clutch = infinity;
       trail = []; last_trail = 0.;
       gate_open = Array.make (Array.length maze.gates) false;
       opened_at = Array.make (Array.length maze.gates) 0.;
@@ -286,6 +288,13 @@ let handle_msg (msg : Protocol.msg) =
       match section_of_pid g player with
       | Some section -> handle_finished g ~section ~time
       | None -> ())
+    | None -> ())
+  | Protocol.Key_got { player } ->
+    (match m.game with
+    | Some g -> (
+      match section_of_pid g player with
+      | Some section when section <> g.my_section -> g.key_got_of.(section) <- true
+      | _ -> ())
     | None -> ())
   | Protocol.Gate_open { gate; _ } ->
     (match m.game with
@@ -551,6 +560,7 @@ let step_playing g =
            g.clutch <- Float.min g.clutch (Collision.clearance g.maze g.cursor.pos));
       if (not g.key_got) && Collision.at_key g.maze ~player:g.my_section g.cursor.pos then begin
         g.key_got <- true;
+        send Protocol.Key_get;
         toast "KEY GET! NOW THE GOAL. GENTLY."
       end;
       if Collision.at_goal g.maze ~player:g.my_section g.cursor.pos then begin
@@ -603,8 +613,7 @@ let hud_statuses g =
 let draw_game g ~overlay_countdown =
   Render.clear ();
   Render.draw_maze_base g.maze ~dim_sections:g.finished;
-  (* only my own key state is known; others' keys show until they finish *)
-  let keys = Array.init g.n (fun s -> if s = g.my_section then g.key_got else false) in
+  let keys = Array.init g.n (fun s -> if s = g.my_section then g.key_got else g.key_got_of.(s)) in
   Render.draw_pads g.maze ~finished:g.finished ~keys ~chars:g.chr_of_section ~now:(now ());
   Render.draw_gates g.maze ~gate_open:g.gate_open ~opened_at:g.opened_at ~chars:g.chr_of_section
     ~names:g.name_of_section ~now:(now ());
@@ -805,7 +814,10 @@ let update_screen () =
         | None -> "AIRHORN_BABY.MP4 - HOUSE DEFAULT"
       in
       ignore culprit;
-      Prank.play m.prank ~video_owner ~caption;
+      let solo = match m.conn with Offline -> true | Online _ -> false in
+      let poll () = match online () with Some c -> Net.recv c | None -> [] in
+      let send_vote () = match online () with Some c -> Net.send c Protocol.Vote_skip | None -> () in
+      Prank.play m.prank ~video_owner ~caption ~solo ~poll ~send_vote;
       m.screen <- Game_state.Blame_report
     | None -> m.screen <- Game_state.Blame_report)
   | _ -> ()

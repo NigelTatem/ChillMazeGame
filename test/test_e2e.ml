@@ -189,6 +189,30 @@ let () =
           | Protocol.Loss_all _ -> `Take ()
           | _ -> `Keep));
 
+      (* ---- skip vote: majority (2/2) ends the video for everyone ---- *)
+      Net.send conn1 Protocol.Vote_skip;
+      let count1, needed1 =
+        wait_for c1 ~what:"skip tally after 1st vote" (function
+          | Protocol.Skip_tally { count; needed } -> `Take (count, needed)
+          | _ -> `Keep)
+      in
+      check "skip tally after first vote is 1/2" (count1 = 1 && needed1 = 2);
+      Net.send conn2 Protocol.Vote_skip;
+      let count2, needed2 =
+        wait_for c1 ~what:"skip tally after 2nd vote" (function
+          | Protocol.Skip_tally { count; needed } -> `Take (count, needed)
+          | _ -> `Keep)
+      in
+      check "skip tally after majority is 2/2" (count2 = 2 && needed2 = 2);
+      ignore
+        (wait_for c1 ~what:"skip_now after majority" (function
+          | Protocol.Skip_now -> `Take ()
+          | _ -> `Keep));
+      ignore
+        (wait_for c2 ~what:"skip_now after majority on c2" (function
+          | Protocol.Skip_now -> `Take ()
+          | _ -> `Keep));
+
       (* ---- disconnect: c2 leaves, c1 gets BYE ---- *)
       Net.close conn2;
       ignore

@@ -96,10 +96,17 @@ type msg =
   | Cursors of { cursors : (int * float * float) list }
   | Finish
   | Finished of { player : int; time : float }
+  | Key_get (* C->S: I grabbed my section's key *)
+  | Key_got of { player : int } (* S->C broadcast, so remote pads update too *)
   | Gate_open of { gate : int; t : float }
   | Loss of { x : float; y : float }
   | Loss_all of { culprit : int; video_owner : int option; t : float }
   | Win of { times : (int * float) list; seed : int64 }
+  (* prank video skip vote: any player can vote once per round; server
+     broadcasts the running tally and, once a majority is reached, Skip_now *)
+  | Vote_skip
+  | Skip_tally of { count : int; needed : int }
+  | Skip_now
   | Ping_emote of { x : float; y : float }
   | Ping of { player : int; x : float; y : float }
   (* connection management *)
@@ -175,6 +182,8 @@ let to_json = function
       [ ("c", `List (List.map (fun (p, x, y) -> `List [ `Int p; `Float x; `Float y ]) cursors)) ]
   | Finish -> tag "finish" []
   | Finished { player; time } -> tag "finished" [ ("player", `Int player); ("time", `Float time) ]
+  | Key_get -> tag "key_get" []
+  | Key_got { player } -> tag "key_got" [ ("player", `Int player) ]
   | Gate_open { gate; t } -> tag "gate_open" [ ("gate", `Int gate); ("time", `Float t) ]
   | Loss { x; y } -> tag "loss" [ ("x", `Float x); ("y", `Float y) ]
   | Loss_all { culprit; video_owner; t } ->
@@ -186,6 +195,10 @@ let to_json = function
     tag "win"
       [ ("times", `List (List.map (fun (p, t) -> `List [ `Int p; `Float t ]) times));
         ("seed", `String (Int64.to_string seed)) ]
+  | Vote_skip -> tag "vote_skip" []
+  | Skip_tally { count; needed } ->
+    tag "skip_tally" [ ("count", `Int count); ("needed", `Int needed) ]
+  | Skip_now -> tag "skip_now" []
   | Ping_emote { x; y } -> tag "ping_emote" [ ("x", `Float x); ("y", `Float y) ]
   | Ping { player; x; y } ->
     tag "ping" [ ("player", `Int player); ("x", `Float x); ("y", `Float y) ]
@@ -246,6 +259,8 @@ let of_json j =
   | "finish" -> Finish
   | "finished" ->
     Finished { player = j |> member "player" |> to_int; time = num (j |> member "time") }
+  | "key_get" -> Key_get
+  | "key_got" -> Key_got { player = j |> member "player" |> to_int }
   | "gate_open" -> Gate_open { gate = j |> member "gate" |> to_int; t = num (j |> member "time") }
   | "loss" -> Loss { x = num (j |> member "x"); y = num (j |> member "y") }
   | "loss_all" ->
@@ -262,6 +277,10 @@ let of_json j =
                | `List [ `Int p; t ] -> (p, num t)
                | x -> raise (Type_error ("times", x)));
         seed = Int64.of_string (j |> member "seed" |> to_string) }
+  | "vote_skip" -> Vote_skip
+  | "skip_tally" ->
+    Skip_tally { count = j |> member "count" |> to_int; needed = j |> member "needed" |> to_int }
+  | "skip_now" -> Skip_now
   | "ping_emote" -> Ping_emote { x = num (j |> member "x"); y = num (j |> member "y") }
   | "ping" ->
     Ping

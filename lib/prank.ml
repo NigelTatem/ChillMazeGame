@@ -274,6 +274,15 @@ let draw_caption ~caption ~progress =
   Graphics.set_color poppy;
   Graphics.fill_rect 0 0 (int_of_float (float_of_int Theme.screen_w *. progress)) 8
 
+(* skip-vote hint, above the caption so the two never overlap *)
+let draw_skip_hint text =
+  Graphics.set_color poppy;
+  Font.iter_pixels text (fun ~i ~col ~row ->
+      Graphics.fill_rect
+        (24 + (((i * Font.advance) + col) * 2))
+        (78 - (row * 2))
+        2 2)
+
 (* Procedural jumpscare: the cut-line fallback. 3 seconds of a huge screaming
    face slammed at the screen with stepped shake, plus the fallback WAV. *)
 let play_fallback ~caption =
@@ -306,8 +315,13 @@ let play_fallback ~caption =
   done
 
 (* Fullscreen playback. Blocking (the round is already over); ESC skips after
-   10s. Falls back procedurally if there is nothing playable. *)
-let play (store : store) ~video_owner ~caption =
+   10s. Falls back procedurally if there is nothing playable.
+
+   Skip vote: [poll] is called every frame to drain the network for
+   Skip_tally/Skip_now (offline callers just pass [fun () -> []]); pressing
+   SPACE either ends playback immediately ([solo], nobody else to vote) or
+   casts one vote via [send_vote] and waits for the server's Skip_now. *)
+let play (store : store) ~video_owner ~caption ~solo ~poll ~send_vote =
   let baked =
     match video_owner with
     | None -> None
@@ -321,28 +335,48 @@ let play (store : store) ~video_owner ~caption =
     let total = float_of_int (Array.length frames) /. fps in
     let t0 = Unix.gettimeofday () in
     let finished = ref false in
+    let voted = ref false in
+    let tally = ref None in
     Graphics.set_color void;
     Graphics.fill_rect 0 0 Theme.screen_w Theme.screen_h;
     while not !finished do
-      let elapsed = Unix.gettimeofday () -. t0 in
-      let idx = int_of_float (elapsed *. fps) in
-      if elapsed >= total || elapsed >= Game_state.video_max then finished := true
-      else begin
-        (match load_frame frames.(min idx (Array.length frames - 1)) with
-        | Some img -> Graphics.draw_image img 0 40 (* letterboxed on void *)
-        | None -> ());
-        draw_caption ~caption ~progress:(elapsed /. total);
-        Graphics.set_color paper;
-        Font.iter_pixels "SIT TIGHT." (fun ~i ~col ~row ->
-            Graphics.fill_rect
-              (Theme.screen_w - 200 + (((i * Font.advance) + col) * 2))
-              (54 - (row * 2)) 2 2);
-        Graphics.synchronize ();
-        (* ESC hides locally after 10s *)
-        while Graphics.key_pressed () do
-          if Graphics.read_key () = '\027' && elapsed > Game_state.video_esc_after then
-            finished := true
-        done;
-        Unix.sleepf (1. /. 30.)
+      List.iter
+        (function
+          | Protocol.Skip_tally { count; needed } -> tally := Some (count, needed)
+          | Protocol.Skip_now -> finished := true
+          | _ -> ())
+        (poll ());
+      if not !finished then begin
+        let elapsed = Unix.gettimeofday () -. t0 in
+        let idx = int_of_float (elapsed *. fps) in
+        if elapsed >= total || elapsed >= Game_state.video_max then finished := true
+        else begin
+          (match load_frame frames.(min idx (Array.length frames - 1)) with
+          | Some img -> Graphics.draw_image img 0 40 (* letterboxed on void *)
+          | None -> ());
+          draw_caption ~caption ~progress:(elapsed /. total);
+          Graphics.set_color paper;
+          Font.iter_pixels "SIT TIGHT." (fun ~i ~col ~row ->
+              Graphics.fill_rect
+                (Theme.screen_w - 200 + (((i * Font.advance) + col) * 2))
+                (54 - (row * 2)) 2 2);
+          draw_skip_hint
+            (if solo then "PRESS SPACE TO SKIP"
+             else
+               match !tally with
+               | Some (c, n) -> Printf.sprintf "SPACE TO SKIP - %d/%d VOTED" c n
+               | None -> "PRESS SPACE TO VOTE SKIP");
+          Graphics.synchronize ();
+          (* ESC hides locally after 10s; SPACE votes (or skips solo) any time *)
+          while Graphics.key_pressed () do
+            match Graphics.read_key () with
+            | '\027' when elapsed > Game_state.video_esc_after -> finished := true
+            | ' ' when not !voted ->
+              voted := true;
+              if solo then finished := true else send_vote ()
+            | _ -> ()
+          done;
+          Unix.sleepf (1. /. 30.)
+        end
       end
     done

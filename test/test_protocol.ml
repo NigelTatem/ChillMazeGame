@@ -58,7 +58,10 @@ let () =
       Pause { retry = 2 };
       Resume;
       Bye { player = 1 };
-      Toast { error = true; text = "UPLOAD FAILED - OVER 20MB" } ]
+      Toast { error = true; text = "UPLOAD FAILED - OVER 20MB" };
+      Vote_skip;
+      Skip_tally { count = 1; needed = 2 };
+      Skip_now ]
   in
   List.iteri
     (fun i msg -> check (Printf.sprintf "msg roundtrip #%d" i) (roundtrip msg = msg))
