@@ -1,9 +1,13 @@
-(* STEADY! server — single authoritative room, plain Unix sockets + select.
+(* STEADY! server — authoritative, multi-room, plain Unix sockets + select.
 
-   Responsibilities: lobby (join/chars/ready), video upload + fan-out,
-   START (seed + N only; everyone generates the maze locally), relaying
-   cursors at 30Hz, validating FINISH, opening gates, first-LOSS-wins,
-   WIN when everyone finished, PAUSE on silent clients, disconnects.
+   Rooms: HOST (Hello with no code) creates a room and gets a shareable
+   code; JOIN (Hello with a code) enters that room. Each room runs its own
+   lobby/game independently.
+
+   Per room: lobby (join/chars/ready), video upload + fan-out, START (seed
+   + N only; everyone generates the maze locally), relaying cursors at
+   30Hz, validating FINISH, opening gates, first-LOSS-wins, WIN when
+   everyone finished, PAUSE on silent clients, disconnects.
 
      dune exec bin/server.exe -- [--port 7777]
 *)
@@ -39,30 +43,39 @@ type game = {
 
 type phase = Lobby | Playing of game
 
-let clients : (int, client) Hashtbl.t = Hashtbl.create 4
-let videos : (int, video) Hashtbl.t = Hashtbl.create 4
-let phase = ref Lobby
+type room = {
+  code : string;
+  clients : (int, client) Hashtbl.t;
+  videos : (int, video) Hashtbl.t;
+  mutable phase : phase;
+  mutable last_cursor_broadcast : float;
+}
+
+let rooms : (string, room) Hashtbl.t = Hashtbl.create 4
+
+(* connections that haven't said Hello yet, so belong to no room *)
+let pending : Net.conn list ref = ref []
 
 let now () = Unix.gettimeofday ()
 let log fmt = Printf.ksprintf (fun s -> Printf.printf "[server] %s\n%!" s) fmt
 
-let iter_clients f = Hashtbl.iter (fun _ c -> f c) clients
-let broadcast msg = iter_clients (fun c -> Net.send c.conn msg)
+let iter_clients room f = Hashtbl.iter (fun _ c -> f c) room.clients
+let broadcast room msg = iter_clients room (fun c -> Net.send c.conn msg)
 
-let host_pid () = Hashtbl.fold (fun pid _ acc -> min pid acc) clients max_int
+let host_pid room = Hashtbl.fold (fun pid _ acc -> min pid acc) room.clients max_int
 
-let lobby_snapshot () =
+let lobby_snapshot room =
   let players =
     Hashtbl.fold
       (fun _ c acc ->
         { Protocol.pid = c.pid; pname = c.name; chr = c.chr; ready = c.ready; vstatus = c.vstatus }
         :: acc)
-      clients []
+      room.clients []
     |> List.sort (fun a b -> compare a.Protocol.pid b.Protocol.pid)
   in
-  Protocol.Lobby_state { players; host = host_pid () }
+  Protocol.Lobby_state { players; host = host_pid room }
 
-let broadcast_lobby () = broadcast (lobby_snapshot ())
+let broadcast_lobby room = broadcast room (lobby_snapshot room)
 
 (* Fan a stored video out to one client in 64KB chunks. *)
 let push_video_to conn ~owner (v : video) =
@@ -72,67 +85,69 @@ let push_video_to conn ~owner (v : video) =
     (Prank.chunks_of_bytes v.v_bytes);
   Net.send conn (Protocol.Vid_done { owner })
 
-let uploads_in_flight () =
+let uploads_in_flight room =
   Hashtbl.fold
     (fun _ c acc -> acc || (match c.vstatus with Protocol.Uploading _ -> true | _ -> false))
-    clients false
+    room.clients false
 
-let start_game () =
-  let n = Hashtbl.length clients in
+let start_game room =
+  let n = Hashtbl.length room.clients in
   let seed = Rng.fresh_seed () in
   let pids =
-    Hashtbl.fold (fun pid _ acc -> pid :: acc) clients [] |> List.sort compare
+    Hashtbl.fold (fun pid _ acc -> pid :: acc) room.clients [] |> List.sort compare
   in
   let assignments = List.mapi (fun section pid -> (pid, section)) pids in
   let section_of = Hashtbl.create 4 in
   List.iter (fun (pid, s) -> Hashtbl.replace section_of pid s) assignments;
   let maze = Maze.generate ~seed ~n in
-  iter_clients (fun c ->
+  iter_clients room (fun c ->
       c.finished <- false;
       c.finish_time <- 0.;
       c.cursor <- maze.sections.(Hashtbl.find section_of c.pid).spawn);
   let countdown = Game_state.countdown_step *. 3. in
-  phase :=
+  room.phase <-
     Playing
       { maze; seed; started_at = now () +. countdown; section_of;
         gate_open = Array.make (Array.length maze.gates) false;
         paused = false; pause_retry = 0 };
-  broadcast (Protocol.Start { seed; n; assignments });
-  log "game start: seed=%Ld n=%d" seed n
+  broadcast room (Protocol.Start { seed; n; assignments });
+  log "[%s] game start: seed=%Ld n=%d" room.code seed n
 
-let end_round () =
-  phase := Lobby;
-  iter_clients (fun c -> c.ready <- false);
-  broadcast_lobby ()
+let end_round room =
+  room.phase <- Lobby;
+  iter_clients room (fun c -> c.ready <- false);
+  broadcast_lobby room
 
-let open_gates_for g ~section =
+let open_gates_for room g ~section =
   Array.iter
     (fun (gate : Maze.gate) ->
       if gate.opener = section && not g.gate_open.(gate.gid) then begin
         g.gate_open.(gate.gid) <- true;
-        broadcast (Protocol.Gate_open { gate = gate.gid; t = now () -. g.started_at })
+        broadcast room (Protocol.Gate_open { gate = gate.gid; t = now () -. g.started_at })
       end)
     g.maze.gates
 
-let check_win g =
-  let all = Hashtbl.fold (fun _ c acc -> acc && c.finished) clients true in
-  if all && Hashtbl.length clients > 0 then begin
+let check_win room g =
+  let all = Hashtbl.fold (fun _ c acc -> acc && c.finished) room.clients true in
+  if all && Hashtbl.length room.clients > 0 then begin
     let times =
-      Hashtbl.fold (fun _ c acc -> (c.pid, c.finish_time) :: acc) clients []
+      Hashtbl.fold (fun _ c acc -> (c.pid, c.finish_time) :: acc) room.clients []
       |> List.sort (fun a b -> compare (fst a) (fst b))
     in
-    broadcast (Protocol.Win { times; seed = g.seed });
-    log "WIN";
-    end_round ()
+    broadcast room (Protocol.Win { times; seed = g.seed });
+    log "[%s] WIN" room.code;
+    end_round room
   end
 
-let pick_video_owner ~culprit =
-  let candidates = Hashtbl.fold (fun o _ acc -> if o = culprit then acc else o :: acc) videos [] in
+let pick_video_owner room ~culprit =
+  let candidates =
+    Hashtbl.fold (fun o _ acc -> if o = culprit then acc else o :: acc) room.videos []
+  in
   match candidates with
-  | [] -> (match Hashtbl.length videos with 0 -> None | _ -> Some culprit)
+  | [] -> (match Hashtbl.length room.videos with 0 -> None | _ -> Some culprit)
   | l -> Some (List.nth l (Rng.int (Rng.create (Rng.fresh_seed ())) (List.length l)))
 
-let handle_finish c g =
+let handle_finish room c g =
   if not c.finished then begin
     let section = Hashtbl.find g.section_of c.pid in
     (* server-side validation: last synced pos within 64px of the goal *)
@@ -142,49 +157,37 @@ let handle_finish c g =
     if d <= 64. then begin
       c.finished <- true;
       c.finish_time <- now () -. g.started_at;
-      broadcast (Protocol.Finished { player = c.pid; time = c.finish_time });
-      open_gates_for g ~section;
-      check_win g
+      broadcast room (Protocol.Finished { player = c.pid; time = c.finish_time });
+      open_gates_for room g ~section;
+      check_win room g
     end
   end
 
-let handle_loss c g (x, y) =
+let handle_loss room c g (x, y) =
   ignore (x, y);
   (* first report wins; everything after the broadcast is ignored because the
      phase flips back to Lobby *)
   let t = now () -. g.started_at in
-  let video_owner = pick_video_owner ~culprit:c.pid in
-  broadcast (Protocol.Loss_all { culprit = c.pid; video_owner; t });
-  log "LOSS: culprit=%d (%s)" c.pid c.name;
-  end_round ()
+  let video_owner = pick_video_owner room ~culprit:c.pid in
+  broadcast room (Protocol.Loss_all { culprit = c.pid; video_owner; t });
+  log "[%s] LOSS: culprit=%d (%s)" room.code c.pid c.name;
+  end_round room
 
-let handle_msg c (msg : Protocol.msg) =
-  match (msg, !phase) with
-  | Protocol.Hello { name; ver }, _ ->
-    if ver <> Protocol.version then
-      Net.send c.conn (Protocol.Reject { reason = "VERSION MISMATCH" })
-    else begin
-      c.name <- (if name = "" then Printf.sprintf "PLAYER%d" (c.pid + 1) else name);
-      (* auto-claim the first free character so a fresh join is playable *)
-      let taken ch = Hashtbl.fold (fun _ o acc -> acc || o.chr = Some ch) clients false in
-      (match List.find_opt (fun ch -> not (taken ch)) [ 0; 1; 2; 3 ] with
-      | Some ch -> c.chr <- Some ch
-      | None -> ());
-      Net.send c.conn (Protocol.Welcome { player_id = c.pid });
-      (* late joiner catches up on already-shared videos *)
-      Hashtbl.iter (fun owner v -> if owner <> c.pid then push_video_to c.conn ~owner v) videos;
-      broadcast_lobby ()
-    end
+let handle_msg room c (msg : Protocol.msg) =
+  match (msg, room.phase) with
+  | Protocol.Hello _, _ -> () (* already admitted; ignore repeats *)
   | Protocol.Pick_char { chr }, Lobby ->
-    let taken = Hashtbl.fold (fun _ o acc -> acc || (o.pid <> c.pid && o.chr = Some chr)) clients false in
+    let taken =
+      Hashtbl.fold (fun _ o acc -> acc || (o.pid <> c.pid && o.chr = Some chr)) room.clients false
+    in
     if (not taken) && chr >= 0 && chr < 4 then begin
       c.chr <- Some chr;
       c.ready <- false (* swap clears ready *)
     end;
-    broadcast_lobby ()
+    broadcast_lobby room
   | Protocol.Set_ready { ready }, Lobby ->
     c.ready <- ready;
-    broadcast_lobby ()
+    broadcast_lobby room
   | Protocol.Vid_meta { fname; size; md5; _ }, Lobby ->
     if size > Prank.max_bytes then
       Net.send c.conn (Protocol.Toast { error = true; text = "UPLOAD FAILED - OVER 20MB" })
@@ -192,7 +195,7 @@ let handle_msg c (msg : Protocol.msg) =
       c.upload <- Some (Buffer.create size);
       c.upload_meta <- Some (fname, size, md5);
       c.vstatus <- Protocol.Uploading 0;
-      broadcast_lobby ()
+      broadcast_lobby room
     end
   | Protocol.Vid_data { data_b64; _ }, Lobby ->
     (match (c.upload, c.upload_meta) with
@@ -202,7 +205,7 @@ let handle_msg c (msg : Protocol.msg) =
       (match c.vstatus with
       | Protocol.Uploading old when pct / 10 <> old / 10 ->
         c.vstatus <- Protocol.Uploading pct;
-        broadcast_lobby ()
+        broadcast_lobby room
       | _ -> ())
     | _ -> ())
   | Protocol.Vid_done _, Lobby ->
@@ -212,53 +215,119 @@ let handle_msg c (msg : Protocol.msg) =
       c.upload <- None;
       c.upload_meta <- None;
       if String.length bytes = size && Prank.md5_hex bytes = md5 then begin
-        Hashtbl.replace videos c.pid { v_fname = fname; v_bytes = bytes; v_md5 = md5 };
+        Hashtbl.replace room.videos c.pid { v_fname = fname; v_bytes = bytes; v_md5 = md5 };
         c.vstatus <- Protocol.Has_video fname;
         Net.send c.conn (Protocol.Vid_ok { owner = c.pid });
-        iter_clients (fun o ->
-            if o.pid <> c.pid then push_video_to o.conn ~owner:c.pid (Hashtbl.find videos c.pid));
-        log "video from %d (%s): %s, %d bytes" c.pid c.name fname size
+        iter_clients room (fun o ->
+            if o.pid <> c.pid then
+              push_video_to o.conn ~owner:c.pid (Hashtbl.find room.videos c.pid));
+        log "[%s] video from %d (%s): %s, %d bytes" room.code c.pid c.name fname size
       end
       else begin
         c.vstatus <- Protocol.No_video;
         Net.send c.conn
           (Protocol.Toast { error = true; text = "UPLOAD FAILED - CHECKSUM, FALLING BACK TO DEFAULT" })
       end;
-      broadcast_lobby ()
+      broadcast_lobby room
     | _ -> ())
   | Protocol.Request_start { rematch; _ }, Lobby ->
-    if c.pid <> host_pid () then ()
-    else if uploads_in_flight () then
+    if c.pid <> host_pid room then ()
+    else if uploads_in_flight room then
       Net.send c.conn (Protocol.Toast { error = true; text = "HOLD ON - A VIDEO IS STILL UPLOADING" })
-    else if (not rematch) && not (Hashtbl.fold (fun _ o acc -> acc && o.ready) clients true) then
+    else if
+      (not rematch) && not (Hashtbl.fold (fun _ o acc -> acc && o.ready) room.clients true)
+    then
       Net.send c.conn (Protocol.Toast { error = true; text = "START UNLOCKS WHEN EVERYONE IS READY" })
-    else start_game ()
-  | Protocol.Request_lobby, Lobby -> if c.pid = host_pid () then broadcast Protocol.To_lobby
+    else start_game room
+  | Protocol.Request_lobby, Lobby -> if c.pid = host_pid room then broadcast room Protocol.To_lobby
   | Protocol.Cursor { x; y }, Playing _ -> c.cursor <- (x, y)
-  | Protocol.Finish, Playing g -> handle_finish c g
-  | Protocol.Loss { x; y }, Playing g -> handle_loss c g (x, y)
+  | Protocol.Finish, Playing g -> handle_finish room c g
+  | Protocol.Loss { x; y }, Playing g -> handle_loss room c g (x, y)
   | Protocol.Ping_emote { x; y }, Playing _ ->
     if now () -. c.last_ping_emote >= 1.0 then begin
       c.last_ping_emote <- now ();
-      broadcast (Protocol.Ping { player = c.pid; x; y })
+      broadcast room (Protocol.Ping { player = c.pid; x; y })
     end
   | _ -> ()
 
-let handle_disconnect c =
-  log "disconnect: %d (%s)" c.pid c.name;
-  Hashtbl.remove clients c.pid;
+let handle_disconnect room c =
+  log "[%s] disconnect: %d (%s)" room.code c.pid c.name;
+  Hashtbl.remove room.clients c.pid;
   Net.close c.conn;
-  broadcast (Protocol.Bye { player = c.pid });
-  (match !phase with
-  | Playing g when Hashtbl.length clients > 0 ->
+  broadcast room (Protocol.Bye { player = c.pid });
+  (match room.phase with
+  | Playing g when Hashtbl.length room.clients > 0 ->
     (* mid-game leaver: their section counts as finished, gates auto-open *)
     (match Hashtbl.find_opt g.section_of c.pid with
-    | Some section -> open_gates_for g ~section
+    | Some section -> open_gates_for room g ~section
     | None -> ());
-    check_win g
-  | Playing _ -> phase := Lobby
+    check_win room g
+  | Playing _ -> room.phase <- Lobby
   | Lobby -> ());
-  if Hashtbl.length clients > 0 then broadcast_lobby ()
+  if Hashtbl.length room.clients = 0 then begin
+    Hashtbl.remove rooms room.code;
+    log "[%s] room closed" room.code
+  end
+  else broadcast_lobby room
+
+(* ---- admission: pending connections become room members on Hello ---- *)
+
+let reject conn reason =
+  Net.send conn (Protocol.Reject { reason });
+  Net.flush conn;
+  Net.close conn
+
+let fresh_room_code () =
+  let rng = Rng.create (Rng.fresh_seed ()) in
+  let rec go () =
+    let code = Theme.room_code rng in
+    if Hashtbl.mem rooms code then go () else code
+  in
+  go ()
+
+let normalize_code code =
+  String.uppercase_ascii (String.trim code)
+
+let admit_to room conn ~name =
+  let pid = List.find (fun p -> not (Hashtbl.mem room.clients p)) [ 0; 1; 2; 3 ] in
+  let c =
+    { conn; pid; name = ""; chr = None; ready = false; vstatus = Protocol.No_video;
+      upload = None; upload_meta = None; cursor = (0., 0.); finished = false;
+      finish_time = 0.; last_ping_emote = 0. }
+  in
+  Hashtbl.replace room.clients pid c;
+  c.name <- (if name = "" then Printf.sprintf "PLAYER%d" (c.pid + 1) else name);
+  (* auto-claim the first free character so a fresh join is playable *)
+  let taken ch = Hashtbl.fold (fun _ o acc -> acc || o.chr = Some ch) room.clients false in
+  (match List.find_opt (fun ch -> not (taken ch)) [ 0; 1; 2; 3 ] with
+  | Some ch -> c.chr <- Some ch
+  | None -> ());
+  Net.send c.conn (Protocol.Welcome { player_id = c.pid; room_code = room.code });
+  (* late joiner catches up on already-shared videos *)
+  Hashtbl.iter (fun owner v -> if owner <> c.pid then push_video_to c.conn ~owner v) room.videos;
+  broadcast_lobby room;
+  log "[%s] joined: pid %d (%s)" room.code c.pid c.name
+
+let handle_hello conn ~name ~ver ~code =
+  if ver <> Protocol.version then reject conn "VERSION MISMATCH"
+  else
+    match code with
+    | None ->
+      let room =
+        { code = fresh_room_code (); clients = Hashtbl.create 4; videos = Hashtbl.create 4;
+          phase = Lobby; last_cursor_broadcast = 0. }
+      in
+      Hashtbl.replace rooms room.code room;
+      log "[%s] room opened" room.code;
+      admit_to room conn ~name
+    | Some code -> (
+      match Hashtbl.find_opt rooms (normalize_code code) with
+      | None -> reject conn "NO MAZE WITH THAT CODE - CHECK THE SPELLING"
+      | Some room ->
+        if Hashtbl.length room.clients >= 4 then reject conn "ROOM FULL (4/4) - SORRY!"
+        else if (match room.phase with Playing _ -> true | Lobby -> false) then
+          reject conn "MATCH IN PROGRESS - TRY AFTER THIS ROUND"
+        else admit_to room conn ~name)
 
 let () =
   (Sys.set_signal Sys.sigpipe Sys.Signal_ignore [@alert "-unsafe_multidomain"]);
@@ -271,67 +340,75 @@ let () =
   Unix.listen listen_fd 8;
   Unix.set_nonblock listen_fd;
   log "listening on port %d" !port;
-  let last_cursor_broadcast = ref 0. in
   while true do
-    let fds = listen_fd :: Hashtbl.fold (fun _ c acc -> c.conn.Net.fd :: acc) clients [] in
+    let fds =
+      listen_fd
+      :: List.map (fun (conn : Net.conn) -> conn.Net.fd) !pending
+      @ Hashtbl.fold
+          (fun _ room acc -> Hashtbl.fold (fun _ c acc -> c.conn.Net.fd :: acc) room.clients acc)
+          rooms []
+    in
     (try ignore (Unix.select fds [] [] (1. /. 60.)) with Unix.Unix_error (Unix.EINTR, _, _) -> ());
-    (* accept *)
+    (* accept: park the socket until its Hello tells us host-or-join *)
     (try
        let fd, _ = Unix.accept listen_fd in
-       let conn = Net.of_fd fd in
-       if Hashtbl.length clients >= 4 then begin
-         Net.send conn (Protocol.Reject { reason = "ROOM FULL (4/4) - SORRY!" });
-         Net.flush conn;
-         Net.close conn
-       end
-       else if (match !phase with Playing _ -> true | Lobby -> false) then begin
-         Net.send conn (Protocol.Reject { reason = "MATCH IN PROGRESS - TRY AFTER THIS ROUND" });
-         Net.flush conn;
-         Net.close conn
-       end
-       else begin
-         let pid =
-           List.find (fun p -> not (Hashtbl.mem clients p)) [ 0; 1; 2; 3 ]
-         in
-         Hashtbl.replace clients pid
-           { conn; pid; name = ""; chr = None; ready = false; vstatus = Protocol.No_video;
-             upload = None; upload_meta = None; cursor = (0., 0.); finished = false;
-             finish_time = 0.; last_ping_emote = 0. };
-         log "connect: pid %d" pid
-       end
+       pending := Net.of_fd fd :: !pending
      with Unix.Unix_error ((Unix.EWOULDBLOCK | Unix.EAGAIN), _, _) -> ());
+    (* pending: first Hello decides the room; anything else is ignored *)
+    let still_pending = ref [] in
+    List.iter
+      (fun conn ->
+        let msgs = Net.recv conn in
+        let hello =
+          List.find_map
+            (function Protocol.Hello { name; ver; code } -> Some (name, ver, code) | _ -> None)
+            msgs
+        in
+        match hello with
+        | Some (name, ver, code) -> handle_hello conn ~name ~ver ~code
+        | None -> if not conn.Net.closed then still_pending := conn :: !still_pending)
+      !pending;
+    pending := !still_pending;
     (* read *)
-    let dead = ref [] in
-    iter_clients (fun c ->
-        List.iter (fun m -> handle_msg c m) (Net.recv c.conn);
-        if c.conn.Net.closed then dead := c :: !dead);
-    List.iter handle_disconnect !dead;
-    (* game tick *)
-    (match !phase with
-    | Playing g ->
-      (* cursor fan-out at 30Hz *)
-      if now () -. !last_cursor_broadcast >= 1. /. 30. then begin
-        last_cursor_broadcast := now ();
-        let cursors =
-          Hashtbl.fold (fun _ c acc -> (c.pid, fst c.cursor, snd c.cursor) :: acc) clients []
-        in
-        broadcast (Protocol.Cursors { cursors })
-      end;
-      (* freeze-for-all on silence > 600ms once the run is actually going *)
-      if now () > g.started_at then begin
-        let worst =
-          Hashtbl.fold (fun _ c acc -> max acc (Net.silent_for c.conn)) clients 0.
-        in
-        if (not g.paused) && worst > Game_state.pause_silence then begin
-          g.paused <- true;
-          g.pause_retry <- g.pause_retry + 1;
-          broadcast (Protocol.Pause { retry = g.pause_retry })
-        end
-        else if g.paused && worst < Game_state.pause_silence /. 2. then begin
-          g.paused <- false;
-          broadcast Protocol.Resume
-        end
-      end
-    | Lobby -> ());
-    iter_clients (fun c -> Net.flush c.conn)
+    Hashtbl.iter
+      (fun _ room ->
+        let dead = ref [] in
+        iter_clients room (fun c ->
+            List.iter (fun m -> handle_msg room c m) (Net.recv c.conn);
+            if c.conn.Net.closed then dead := c :: !dead);
+        List.iter (handle_disconnect room) !dead)
+      (Hashtbl.copy rooms);
+    (* game tick per room *)
+    Hashtbl.iter
+      (fun _ room ->
+        match room.phase with
+        | Playing g ->
+          (* cursor fan-out at 30Hz *)
+          if now () -. room.last_cursor_broadcast >= 1. /. 30. then begin
+            room.last_cursor_broadcast <- now ();
+            let cursors =
+              Hashtbl.fold
+                (fun _ c acc -> (c.pid, fst c.cursor, snd c.cursor) :: acc)
+                room.clients []
+            in
+            broadcast room (Protocol.Cursors { cursors })
+          end;
+          (* freeze-for-all on silence > 600ms once the run is actually going *)
+          if now () > g.started_at then begin
+            let worst =
+              Hashtbl.fold (fun _ c acc -> max acc (Net.silent_for c.conn)) room.clients 0.
+            in
+            if (not g.paused) && worst > Game_state.pause_silence then begin
+              g.paused <- true;
+              g.pause_retry <- g.pause_retry + 1;
+              broadcast room (Protocol.Pause { retry = g.pause_retry })
+            end
+            else if g.paused && worst < Game_state.pause_silence /. 2. then begin
+              g.paused <- false;
+              broadcast room Protocol.Resume
+            end
+          end
+        | Lobby -> ())
+      rooms;
+    Hashtbl.iter (fun _ room -> iter_clients room (fun c -> Net.flush c.conn)) rooms
   done

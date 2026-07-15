@@ -349,12 +349,13 @@ let draw_ping (x, y) ~age =
 
 let hud_y = Theme.screen_h - Theme.hud_h
 
-let draw_hud ~players ~statuses ~elapsed =
+let draw_hud ~room_code ~players ~statuses ~elapsed =
   Graphics.set_color paper_dim;
   Graphics.fill_rect 0 hud_y Theme.screen_w Theme.hud_h;
   Graphics.set_color ink;
   Graphics.fill_rect 0 hud_y Theme.screen_w 3;
-  let x = ref 16 in
+  ignore (chip 16 (hud_y + 20) room_code);
+  let x = ref 190 in
   List.iter
     (fun (chr, status) ->
       let c = Theme.character chr in
@@ -380,7 +381,8 @@ let cx = Theme.screen_w / 2
 (* S0 Title *)
 let title_host_btn = { bx = cx - 340; by = 280; bw = 300; bh = 72; blabel = "HOST MAZE" }
 let title_join_btn = { bx = cx + 40; by = 280; bw = 300; bh = 72; blabel = "JOIN" }
-let title_name_field = { bx = cx - 150; by = 200; bw = 300; bh = 48; blabel = "" }
+let title_name_field = { bx = cx - 340; by = 200; bw = 300; bh = 48; blabel = "" }
+let title_code_field = { bx = cx + 40; by = 200; bw = 300; bh = 48; blabel = "" }
 
 (* Text input field: label on top, placeholder when empty, blinking caret
    when focused — so it reads as "type here", not as a button. *)
@@ -401,7 +403,7 @@ let draw_field field ~label ~value ~placeholder ~focused ~caret_on =
     Graphics.fill_rect cx0 (f.by + 12) (scale + 1) (f.bh - 24)
   end
 
-let draw_title ~name ~status ~time =
+let draw_title ~name ~code ~focus_code ~status ~time =
   clear ();
   (* logo wobbles: shear flips every 0.8s, stepped (no easing) *)
   let sh = if int_of_float (time /. 0.8) mod 2 = 0 then 0.05 else -0.03 in
@@ -416,9 +418,11 @@ let draw_title ~name ~status ~time =
   draw_button Secondary title_join_btn;
   let caret_on = int_of_float (time *. 2.5) mod 2 = 0 in
   draw_field title_name_field ~label:"YOUR NAME" ~value:name ~placeholder:"TYPE A NICKNAME"
-    ~focused:true ~caret_on;
+    ~focused:(not focus_code) ~caret_on;
+  draw_field title_code_field ~label:"ROOM CODE (TO JOIN)" ~value:code ~placeholder:"KIWI-42"
+    ~focused:focus_code ~caret_on;
   text_centered ink_soft ~scale:Theme.scale_small cx 140
-    "TYPE A NICKNAME, THEN HOST OR JOIN.";
+    "HOST A NEW MAZE, OR TYPE A FRIEND'S CODE AND JOIN. TAB SWITCHES FIELDS.";
   text_centered ink_soft ~scale:Theme.scale_small cx 60 status
 
 (* S1 Lobby *)
@@ -432,8 +436,12 @@ let lobby_prank_btn = { bx = 40; by = 40; bw = 260; bh = 60; blabel = "PRANK SET
 let lobby_ready_btn = { bx = 340; by = 40; bw = 200; bh = 60; blabel = "READY" }
 let lobby_start_btn = { bx = Theme.screen_w - 320; by = 40; bw = 280; bh = 60; blabel = "START MAZE" }
 
-let draw_lobby ~players ~me ~host ~any_no_video ~solo ~mouse =
+let draw_lobby ~room_code ~players ~me ~host ~any_no_video ~solo ~mouse =
   clear ();
+  ignore (chip 40 (Theme.screen_h - 64) room_code);
+  if not solo then
+    text ink_soft ~scale:Theme.scale_small 40 (Theme.screen_h - 96)
+      "SHARE THIS CODE - FRIENDS TYPE IT UNDER JOIN";
   let joined = List.length players in
   text (if joined = 4 then poppy else ink) ~scale:Theme.scale_label (Theme.screen_w - 260)
     (Theme.screen_h - 52)
@@ -498,7 +506,7 @@ let draw_lobby ~players ~me ~host ~any_no_video ~solo ~mouse =
       text_centered ink_soft ~scale:Theme.scale_small (card.bx + (card.bw / 2)) (card.by + 90)
         "OPEN SLOT";
       text_centered ink_soft ~scale:Theme.scale_small (card.bx + (card.bw / 2)) (card.by + 45)
-        "FRIENDS AUTO-JOIN")
+        (if solo then "" else room_code))
   done;
   (* bottom bar *)
   draw_button Secondary lobby_prank_btn;
@@ -518,7 +526,7 @@ let draw_lobby ~players ~me ~host ~any_no_video ~solo ~mouse =
       (lobby_start_btn.by + 30) "HOST STARTS THE MAZE";
   text_centered ink_soft ~scale:Theme.scale_small cx 130
     (if solo then "IT'S JUST YOU AND THE WALLS. ARM A PRANK FOR FUTURE-YOU, THEN START."
-     else "START UNLOCKS WHEN EVERYONE IS READY. SEND FRIENDS YOUR LINK - MAZE SCALES TO 1-4.")
+     else "START UNLOCKS WHEN EVERYONE IS READY. SHARE THE CODE - MAZE SCALES TO 1-4.")
 
 (* S2 Prank setup *)
 let prank_back_btn = { bx = 40; by = 40; bw = 180; bh = 60; blabel = "BACK" }

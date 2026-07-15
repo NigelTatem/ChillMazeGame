@@ -22,8 +22,9 @@ let () =
       (Protocol.b64_decode (Protocol.b64_encode s) = s)
   done;
   let msgs : Protocol.msg list =
-    [ Hello { name = "AVA"; ver = Protocol.version };
-      Welcome { player_id = 2 };
+    [ Hello { name = "AVA"; ver = Protocol.version; code = None };
+      Hello { name = "BEN"; ver = Protocol.version; code = Some "KIWI-42" };
+      Welcome { player_id = 2; room_code = "KIWI-42" };
       Reject { reason = "ROOM FULL (4/4) - SORRY!" };
       Lobby_state
         { players =

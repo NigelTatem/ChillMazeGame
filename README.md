@@ -86,7 +86,7 @@ test/           unit tests + spawn-the-server e2e (plain asserts)
 ## Known prototype cuts
 
 - No OS cursor hiding / window-leave pause (OCaml Graphics has no API for it).
-- No room codes — the server hosts a single room; everyone who connects lands in the same lobby.
+- Rooms: HOST creates a room and gets a code; JOIN with the code enters it. Multiple rooms can run concurrently on one server.
 - HARDER MAZE currently rerolls a new seed (no +20% path / −12px corridor yet).
 - Remote cursors are drawn at the last synced position (no 100ms interpolation).
 - Dead-end trimming / decoy-count tuning from the generator spec not implemented.

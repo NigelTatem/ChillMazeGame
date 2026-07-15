@@ -52,8 +52,11 @@ type model = {
   mutable screen : Game_state.screen;
   mutable conn : conn_state;
   mutable name : string;
+  mutable code_input : string; (* room code typed on the title screen (JOIN) *)
+  mutable focus_code : bool;
   mutable status : string;
   mutable my_pid : int;
+  mutable room_code : string; (* the room we're actually in, from Welcome *)
   mutable players : Protocol.player_info list;
   mutable host : int;
   mutable toast : (string * bool * float) option;
@@ -68,8 +71,8 @@ type model = {
 }
 
 let m =
-  { screen = Game_state.Title; conn = Offline; name = "";
-    status = ""; my_pid = 0; players = [];
+  { screen = Game_state.Title; conn = Offline; name = ""; code_input = "";
+    focus_code = false; status = ""; my_pid = 0; room_code = ""; players = [];
     host = 0; toast = None; game = None; prank = Prank.create_store (); prank_input = "";
     upload_chunks = []; upload_total = 0; vid_rx = Hashtbl.create 2; last_button = false }
 
@@ -147,6 +150,7 @@ let new_game ~seed ~n ~assignments =
 let start_offline () =
   if m.name = "" then m.name <- "PLAYER";
   synth_offline_players ();
+  m.room_code <- "SOLO-01";
   m.screen <- Game_state.Lobby
 
 let start_offline_game () =
@@ -160,7 +164,8 @@ let section_of_pid g pid =
 
 (* ---------------- networking ---------------- *)
 
-let connect_to_server () =
+(* code = None hosts a fresh room; Some code joins a friend's room *)
+let connect_to_server ~code =
   match online () with
   | Some _ -> true
   | None -> (
@@ -168,7 +173,7 @@ let connect_to_server () =
       if m.name = "" then m.name <- "PLAYER";
       let c = Net.connect ~host:!host_arg ~port:!port_arg in
       m.conn <- Online c;
-      Net.send c (Protocol.Hello { name = m.name; ver = Protocol.version });
+      Net.send c (Protocol.Hello { name = m.name; ver = Protocol.version; code });
       true
     with _ ->
       m.status <- Printf.sprintf "COULD NOT REACH SERVER %s:%d" !host_arg !port_arg;
@@ -228,8 +233,9 @@ let step_confetti g =
 
 let handle_msg (msg : Protocol.msg) =
   match msg with
-  | Protocol.Welcome { player_id } ->
+  | Protocol.Welcome { player_id; room_code } ->
     m.my_pid <- player_id;
+    m.room_code <- room_code;
     m.screen <- Game_state.Lobby
   | Protocol.Reject { reason } ->
     m.status <- reason;
@@ -343,8 +349,12 @@ let drain_network () =
     Net.flush c;
     if c.Net.closed then begin
       m.conn <- Offline;
-      toast ~error:true "DISCONNECTED FROM SERVER";
-      m.screen <- Game_state.Title
+      (* a Reject already put us back on the title with its own toast;
+         only an unexpected drop mid-lobby/game deserves this one *)
+      if m.screen <> Game_state.Title then begin
+        toast ~error:true "DISCONNECTED FROM SERVER";
+        m.screen <- Game_state.Title
+      end
     end
   | None -> ()
 
@@ -384,21 +394,31 @@ let text_input_key ?(upper = true) c ~(target : string) ~max_len =
 
 let handle_title_key c =
   match c with
-  | '\t' | '\r' | '\n' -> ()
-  | _ -> m.name <- text_input_key c ~target:m.name ~max_len:8
+  | '\t' -> m.focus_code <- not m.focus_code
+  | '\r' | '\n' -> ()
+  | _ ->
+    if m.focus_code then m.code_input <- text_input_key c ~target:m.code_input ~max_len:10
+    else m.name <- text_input_key c ~target:m.name ~max_len:8
 
-(* No room code anymore: the demo pre-wires every desktop to the same server,
-   so HOST and JOIN both just connect; the first player in becomes host. *)
+(* HOST asks the server for a fresh room (and its code, shown in the lobby);
+   JOIN sends the typed code and the server routes us to that room. *)
 let handle_title_click pos =
   if Render.button_hit Render.title_host_btn pos then begin
     if !offline_arg then start_offline ()
-    else if connect_to_server () then m.status <- "CONNECTING..."
+    else if connect_to_server ~code:None then m.status <- "OPENING A ROOM..."
     else start_offline () (* graceful cut line: no server -> solo *)
   end
   else if Render.button_hit Render.title_join_btn pos then begin
     if !offline_arg then toast ~error:true "OFFLINE MODE - HOST A SOLO MAZE INSTEAD"
-    else if connect_to_server () then m.status <- "JOINING..."
+    else if String.trim m.code_input = "" then begin
+      m.focus_code <- true;
+      toast ~error:true "TYPE A FRIEND'S ROOM CODE FIRST - OR HOST A NEW MAZE"
+    end
+    else if connect_to_server ~code:(Some (String.trim m.code_input)) then
+      m.status <- "JOINING..."
   end
+  else if Render.button_hit Render.title_code_field pos then m.focus_code <- true
+  else if Render.button_hit Render.title_name_field pos then m.focus_code <- false
 
 (* Offline, the lobby is local state: picks/ready mutate the synth roster and
    START launches the solo maze directly. Online, everything goes via server. *)
@@ -583,7 +603,7 @@ let draw_game g ~overlay_countdown =
     ~speed:(Physics.speed g.cursor) ~trail:g.trail g.cursor.pos;
   List.iter (fun (x, y, at) -> Render.draw_ping (x, y) ~age:(now () -. at)) g.pings;
   let elapsed = if overlay_countdown = None then now () -. g.started_at else 0. in
-  Render.draw_hud
+  Render.draw_hud ~room_code:m.room_code
     ~players:(Array.to_list g.chr_of_section)
     ~statuses:(hud_statuses g) ~elapsed:(max 0. elapsed);
   (match g.banner with
@@ -627,12 +647,14 @@ let blame_rows g culprit_section t =
 
 let draw_current () =
   (match m.screen with
-  | Game_state.Title -> Render.draw_title ~name:m.name ~status:m.status ~time:(now ())
+  | Game_state.Title ->
+    Render.draw_title ~name:m.name ~code:m.code_input ~focus_code:m.focus_code ~status:m.status
+      ~time:(now ())
   | Game_state.Lobby ->
     let any_no_video =
       List.exists (fun (p : Protocol.player_info) -> p.vstatus = Protocol.No_video) m.players
     in
-    Render.draw_lobby ~players:m.players ~me:(Some m.my_pid) ~host:m.host
+    Render.draw_lobby ~room_code:m.room_code ~players:m.players ~me:(Some m.my_pid) ~host:m.host
       ~any_no_video ~solo:(m.conn = Offline) ~mouse:(Graphics.mouse_pos ())
   | Game_state.Prank_setup ->
     let uploading_pct =
