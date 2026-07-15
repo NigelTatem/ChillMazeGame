@@ -1,0 +1,11 @@
+(executable
+ (name main)
+ (modes js)
+ (js_of_ocaml
+  ; Separate compilation keeps js_of_ocaml's memory bounded — whole-program
+  ; minification of a Core+effects bundle OOMs small build hosts.
+  (compilation_mode separate)
+  (flags (:standard --effects=cps)))
+ (libraries core js_of_ocaml knot_maze knot_protocol)
+ (preprocess
+  (pps ppx_jane js_of_ocaml-ppx)))

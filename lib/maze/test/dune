@@ -1,0 +1,6 @@
+(library
+ (name knot_maze_test)
+ (inline_tests)
+ (libraries core knot_maze)
+ (preprocess
+  (pps ppx_jane)))

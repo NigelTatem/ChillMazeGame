@@ -1,0 +1,6 @@
+(library
+ (name knot_protocol_test)
+ (inline_tests)
+ (libraries core knot_protocol)
+ (preprocess
+  (pps ppx_jane)))

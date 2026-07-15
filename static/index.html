@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Knot Alone · a cozy co-op maze</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='44' fill='%23e07a3f'/><circle cx='38' cy='44' r='6' fill='%2333291f'/><circle cx='62' cy='44' r='6' fill='%2333291f'/></svg>">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body data-screen="landing">
+
+  <!-- LANDING -->
+  <section id="landing" class="screen card-screen">
+    <div class="card">
+      <p class="kicker">a cozy co-op maze · 2–4 pals · one labyrinth</p>
+      <h1>KNOT<span class="accent">ALONE</span></h1>
+      <p class="tagline">three pressure plates, one runner, one exit.<br>
+        kiss a wall — or a pal — and <em>everyone</em> gets the prank clip.<br>
+        lose together, win together.</p>
+      <label class="field">
+        <span>your name</span>
+        <input id="name-input" maxlength="12" placeholder="e.g. Hansel" autocomplete="off">
+      </label>
+      <div class="row">
+        <button id="create-btn" class="primary">make a room</button>
+        <span class="or">or</span>
+        <input id="code-input" maxlength="4" placeholder="CODE" autocomplete="off" class="code">
+        <button id="join-btn">join pals</button>
+      </div>
+      <p class="fineprint">mouse only · the cursor is you · don't touch the walls</p>
+    </div>
+  </section>
+
+  <!-- LOBBY -->
+  <section id="lobby" class="screen card-screen">
+    <div class="card wide">
+      <p class="kicker">room</p>
+      <div class="room-row">
+        <h2 id="room-code">····</h2>
+        <input id="join-link" readonly>
+        <button id="copy-link" class="mini">copy link</button>
+      </div>
+      <div id="pal-cards"></div>
+      <div class="controls">
+        <label class="control"><input type="checkbox" id="classic-toggle" checked>
+          <span>🃏 classic ending <small>the final pinch of level 10 fires the clip no matter what — the homage</small></span>
+        </label>
+        <label class="control"><span>start at level</span>
+          <select id="level-select">
+            <option>1</option><option>2</option><option>3</option><option>4</option><option>5</option>
+            <option>6</option><option>7</option><option>8</option><option>9</option><option>10</option>
+          </select>
+        </label>
+        <label class="control"><span>pals</span>
+          <select id="pals-select">
+            <option>1</option><option>2</option><option>3</option><option value="4" selected>4</option>
+          </select>
+        </label>
+      </div>
+      <button id="start-btn" class="primary big">into the maze →</button>
+      <p id="lobby-hint" class="fineprint"></p>
+      <p class="fineprint">each pal can upload their own prank clip (≤ 15 MB video, ~5 s plays).<br>
+        whoever causes the fail, their clip blasts on every screen — fullscreen, unmuted, unskippable.</p>
+    </div>
+  </section>
+
+  <!-- GAME -->
+  <section id="game" class="screen">
+    <canvas id="game-canvas" width="900" height="600"></canvas>
+    <button id="tweaks-btn" title="tweaks">⚙</button>
+    <div id="tweaks-pop">
+      <label><input type="checkbox" id="stripes-toggle" checked> route stripes</label>
+      <label><input type="checkbox" id="sound-toggle" checked> sound</label>
+    </div>
+  </section>
+
+  <!-- VICTORY -->
+  <section id="won" class="screen card-screen">
+    <div class="card">
+      <p class="kicker">level 10 · the needle · escaped</p>
+      <h1>OUT OF<span class="accent">THE KNOT</span></h1>
+      <p id="won-stats" class="tagline"></p>
+      <button id="won-lobby-btn" class="primary">back to the lobby</button>
+      <p class="fineprint">(the host presses the button)</p>
+    </div>
+  </section>
+
+  <!-- GOTCHA -->
+  <section id="gotcha" class="screen card-screen dark">
+    <div class="card">
+      <p class="kicker">classic mode</p>
+      <h1>YOU'VE BEEN<span class="accent">MAZED</span></h1>
+      <p id="gotcha-by" class="tagline"></p>
+      <p class="tagline small">in loving homage to <em>the maze</em> (2003) —<br>
+        the narrowest passage was never survivable.</p>
+      <button id="gotcha-lobby-btn" class="primary">back to the lobby</button>
+      <p class="fineprint">(the host presses the button)</p>
+    </div>
+  </section>
+
+  <!-- PRANK OVERLAY -->
+  <div id="prank-overlay" class="hidden">
+    <video id="prank-video" class="hidden" playsinline></video>
+    <canvas id="dance-canvas" class="hidden"></canvas>
+    <p id="prank-caption"></p>
+  </div>
+
+  <!-- plumbing -->
+  <div id="toasts"></div>
+  <input type="file" id="clip-input" accept="video/*" class="hidden">
+  <video id="preload-video-0" class="hidden" muted></video>
+  <video id="preload-video-1" class="hidden" muted></video>
+  <video id="preload-video-2" class="hidden" muted></video>
+  <video id="preload-video-3" class="hidden" muted></video>
+
+  <script src="/client.js"></script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+(executable
+ (name seed_search)
+ (modules seed_search)
+ (libraries core knot_maze)
+ (preprocess
+  (pps ppx_jane)))
+
+(executable
+ (name e2e_bot)
+ (modules e2e_bot)
+ (libraries
+  core
+  async
+  cohttp
+  cohttp-async
+  async_websocket
+  cohttp_async_websocket
+  core_unix.command_unix
+  uri
+  knot_maze
+  knot_protocol)
+ (preprocess
+  (pps ppx_jane)))

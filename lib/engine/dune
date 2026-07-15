@@ -1,0 +1,5 @@
+(library
+ (name knot_engine)
+ (libraries core knot_maze knot_protocol)
+ (preprocess
+  (pps ppx_jane)))
