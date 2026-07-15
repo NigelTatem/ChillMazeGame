@@ -506,10 +506,12 @@ let draw_prank_setup ~players ~me ~path_input ~uploading_pct =
         draw_button ~scale:Theme.scale_small Secondary { b with blabel = label }
       end)
     players;
-  (* file path input (Graphics has no file dialog) *)
+  (* fallback path input; the action button opens the system file picker *)
   outlined_round_rect ~fill:paper ~outline:ink ~t:2 60 130 (Theme.screen_w - 120) 56 12;
   text (if path_input = "" then ink_soft else ink) ~scale:Theme.scale_small 84 148
-    (if path_input = "" then "TYPE A VIDEO FILE PATH THEN PRESS ENTER" else path_input);
+    (if path_input = ""
+     then "UPLOAD YOURS OPENS A FILE PICKER. NO PICKER? TYPE A PATH HERE, THEN ENTER"
+     else path_input);
   (match uploading_pct with
   | Some pct -> text ink_soft ~scale:Theme.scale_small 84 100 (Printf.sprintf "SENDING... %d%%" pct)
   | None -> ());
@@ -557,12 +559,13 @@ let draw_win ~n ~chars ~time ~seed ~flavor ~quip ~stats ~is_host ~confetti ~now 
   end
   else text_centered ink_soft ~scale:Theme.scale_label cx 130 "WAITING FOR HOST..."
 
-(* S6 beat 1: loss slam *)
-let draw_loss_slam ~culprit ~shake =
+(* S6 beat 1: loss slam. [culprit] = character (for the chip color),
+   [name] = the player's nickname. *)
+let draw_loss_slam ~culprit ~name ~shake =
   clear ~color:ink ();
   let ox, oy = shake in
   text_centered ~shear:(-0.06) paper ~scale:Theme.scale_slam (cx + ox) (450 + oy) "YOU LOST!!";
-  let label = Printf.sprintf "%s TOUCHED A WALL" (Theme.character culprit).cname in
+  let label = Printf.sprintf "%s TOUCHED A WALL" name in
   let w = Font.text_width ~scale:Theme.scale_label label + 40 in
   fill_round_rect (char_color culprit) (cx - (w / 2) + ox) (300 + oy) w 50 25;
   text_centered paper ~scale:Theme.scale_label (cx + ox) (325 + oy) label
@@ -585,7 +588,7 @@ let draw_blame ~rows ~quip ~is_host =
       text ink ~scale:Theme.scale_label 200 (y + 30) r.br_name;
       text (if r.br_culprit then ink else ink_soft) ~scale:Theme.scale_small 520 (y + 32) r.br_line)
     rows;
-  text_centered ink_soft ~scale:Theme.scale_small cx 170 quip;
+  text_centered ink_soft ~scale:Theme.scale_small cx 190 quip;
   if is_host then begin
     draw_button Primary blame_back_btn;
     draw_button Secondary blame_lobby_btn
@@ -632,11 +635,12 @@ let draw_engage_hint (sx, sy) ~name ~now =
   let ty = if y > 660 then y - 58 else y + 52 in
   text_centered ink ~scale:Theme.scale_small tx ty msg
 
-(* Toast: one slot, bottom-center. error = poppy, info = paper. *)
-let draw_toast ~error msg =
+(* Toast: one slot, bottom-center. error = poppy, info = paper. [y] lets
+   each screen lift the toast clear of its own bottom controls. *)
+let draw_toast ?(y = 16) ~error msg =
   let scale = Theme.scale_small in
   let w = Font.text_width ~scale msg + 48 in
-  let x = cx - (w / 2) and y = 16 in
+  let x = cx - (w / 2) in
   outlined_round_rect ~fill:(if error then poppy else paper) ~outline:ink ~t:2 x y w 44 22;
   text (if error then paper else ink) ~scale (x + 24) (y + 15) msg
 

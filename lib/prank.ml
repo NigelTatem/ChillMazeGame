@@ -40,6 +40,42 @@ let work_dir =
 
 let command_exists cmd = Sys.command (Printf.sprintf "command -v %s >/dev/null 2>&1" cmd) = 0
 
+(* Native file-picker dialog (Graphics has none): zenity on most Linux
+   desktops, kdialog on KDE, osascript on macOS. Blocking is fine — it's
+   only ever called from the lobby. Returns None if no tool exists or the
+   player cancels; the typed-path box remains as the fallback. *)
+let choose_file () =
+  let cmd =
+    if command_exists "zenity" then
+      (* the xdotool raise matters on WM-less X servers (e.g. bare VNC),
+         where the dialog would otherwise map behind the game window *)
+      Some
+        "zenity --file-selection --title='PICK A PRANK VIDEO (MP4/WEBM)' \
+         --file-filter='Videos | *.mp4 *.webm *.MP4 *.WEBM' 2>/dev/null & pid=$!; sleep 0.5; \
+         command -v xdotool >/dev/null 2>&1 && \
+         xdotool search --name 'PICK A PRANK VIDEO' windowraise >/dev/null 2>&1; wait $pid"
+    else if command_exists "kdialog" then
+      Some "kdialog --getopenfilename . 'Videos (*.mp4 *.webm)' 2>/dev/null"
+    else if command_exists "osascript" then
+      Some
+        "osascript -e 'POSIX path of (choose file with prompt \"PICK A PRANK VIDEO\" of type \
+         {\"mp4\", \"webm\"})' 2>/dev/null"
+    else None
+  in
+  match cmd with
+  | None -> None
+  | Some cmd -> (
+    try
+      let ic = Unix.open_process_in cmd in
+      let line = try Some (String.trim (input_line ic)) with End_of_file -> None in
+      (match Unix.close_process_in ic with
+      | Unix.WEXITED 0 -> ( match line with Some p when p <> "" -> Some p | _ -> None)
+      | _ -> None)
+    with _ -> None)
+
+let has_picker () =
+  command_exists "zenity" || command_exists "kdialog" || command_exists "osascript"
+
 let validate path =
   if not (Sys.file_exists path) then Error "FILE NOT FOUND"
   else

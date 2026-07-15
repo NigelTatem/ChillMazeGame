@@ -120,8 +120,12 @@ let new_game ~seed ~n ~assignments =
       if pid = m.my_pid then my_section := section;
       match List.find_opt (fun (p : Protocol.player_info) -> p.pid = pid) m.players with
       | Some p ->
-        chr_of_section.(section) <- Option.value p.chr ~default:section;
-        name_of_section.(section) <- (Theme.character (Option.value p.chr ~default:section)).cname
+        let chr = Option.value p.chr ~default:section in
+        chr_of_section.(section) <- chr;
+        (* banners/quips/gates address the player by their nickname; the
+           character name is only the fallback for unnamed players *)
+        name_of_section.(section) <-
+          (if p.pname = "" then (Theme.character chr).cname else p.pname)
       | None -> ())
     assignments;
   let g =
@@ -437,11 +441,17 @@ let handle_prank_click pos =
     List.iteri
       (fun row (p : Protocol.player_info) ->
         if p.pid = m.my_pid && Render.button_hit (Render.prank_action_btn ~row) pos then
+          (* typed path takes priority; otherwise open the system file picker *)
           if m.prank_input <> "" then begin
             begin_upload m.prank_input;
             m.prank_input <- ""
           end
-          else toast "TYPE A FILE PATH IN THE BOX FIRST, THEN ENTER")
+          else
+            match Prank.choose_file () with
+            | Some path -> begin_upload path
+            | None ->
+              if Prank.has_picker () then toast "NO FILE PICKED - KEEPING THINGS AS THEY WERE"
+              else toast "NO FILE DIALOG ON THIS MACHINE - TYPE A PATH BELOW, THEN ENTER")
       m.players
 
 let request_rematch ~harder =
@@ -682,7 +692,8 @@ let draw_current () =
           (Rng.int rng 13 - 6, Rng.int rng 13 - 6)
         else (0, 0)
       in
-      Render.draw_loss_slam ~culprit:g.chr_of_section.(culprit) ~shake
+      Render.draw_loss_slam ~culprit:g.chr_of_section.(culprit)
+        ~name:g.name_of_section.(culprit) ~shake
     | None -> ())
   | Game_state.Loss_video -> () (* Prank.play draws synchronously in update *)
   | Game_state.Blame_report ->
@@ -696,7 +707,16 @@ let draw_current () =
     | None -> ()));
   (match m.toast with
   | Some (text, error, at) when now () -. at < Game_state.toast_duration ->
-    Render.draw_toast ~error text
+    (* lift the toast above each screen's bottom controls *)
+    let y =
+      match m.screen with
+      | Game_state.Lobby -> 108
+      | Game_state.Prank_setup -> 192
+      | Game_state.Win_screen -> 180
+      | Game_state.Blame_report -> 130
+      | _ -> 16
+    in
+    Render.draw_toast ~y ~error text
   | Some _ -> m.toast <- None
   | None -> ());
   Render.present ()
