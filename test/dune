@@ -1,0 +1,15 @@
+; alcotest is not installed in this switch (CLAUDE.md allows it, but the
+; OxCaml switch guards it), so tests are plain assert-based executables:
+; exit 0 = pass, which is exactly what dune's test runner checks.
+(tests
+ (names test_maze test_physics test_protocol)
+ (modules test_maze test_physics test_protocol)
+ (libraries steady))
+
+; end-to-end: spawns the real server binary and drives two scripted clients
+(test
+ (name test_e2e)
+ (modules test_e2e)
+ (libraries steady unix)
+ (action
+  (run %{test} %{exe:../bin/server.exe})))

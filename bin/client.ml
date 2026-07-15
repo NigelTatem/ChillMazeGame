@@ -1,0 +1,772 @@
+(* STEADY! client — one single-threaded loop, per the Graphics constraint:
+   poll input -> drain network (non-blocking) -> step physics (fixed 60Hz
+   accumulator) -> draw. No blocking reads in the render loop.
+
+     dune exec bin/client.exe -- [--offline] [--host H] [--port P] [--name N]
+     dune exec bin/client.exe -- --smoke   (draw every screen once and exit)
+
+   Offline (--offline or when no server is reachable): HOST MAZE starts a
+   solo run directly — title -> countdown -> maze -> win/loss -> title. This
+   is build-order slice 1 and must always keep working. *)
+
+open Steady
+
+let tick = Physics.tick_dt
+
+(* ---------------- model ---------------- *)
+
+type game = {
+  maze : Maze.t;
+  seed : int64;
+  n : int;
+  my_section : int;
+  chr_of_section : int array;
+  name_of_section : string array;
+  pid_of_section : int array;
+  mutable cursor : Physics.cursor;
+  mutable trail : (float * float) list;
+  mutable last_trail : float;
+  gate_open : bool array;
+  opened_at : float array;
+  mutable remote : (int * float * float) list; (* section, x, y — cosmetic *)
+  finished : bool array; (* per section *)
+  finish_times : float array;
+  mutable started_at : float; (* local clock at GO *)
+  mutable banner : (string * float) option;
+  mutable pings : (float * float * float) list; (* x, y, at *)
+  mutable paused : int option; (* Some retry *)
+  mutable last_cursor_send : float;
+  mutable last_ping : float;
+  mutable loss : (int * int option * float) option; (* culprit section, video owner pid, t *)
+  mutable win_times : (int * float) list option;
+  mutable confetti : (float * float * float * float * int * bool) list;
+}
+
+type conn_state = Offline | Online of Net.conn
+
+type model = {
+  mutable screen : Game_state.screen;
+  mutable conn : conn_state;
+  mutable name : string;
+  mutable code_input : string;
+  mutable focus_code : bool;
+  mutable status : string;
+  mutable my_pid : int;
+  mutable room_code : string;
+  mutable players : Protocol.player_info list;
+  mutable host : int;
+  mutable toast : (string * bool * float) option;
+  mutable game : game option;
+  prank : Prank.store;
+  mutable prank_input : string;
+  mutable upload_chunks : string list; (* pending b64 chunks (online dribble) *)
+  mutable upload_total : int;
+  (* video receive assembly: owner -> buffer + meta *)
+  vid_rx : (int, Buffer.t * string * int * string) Hashtbl.t;
+  mutable last_button : bool;
+}
+
+let m =
+  { screen = Game_state.Title; conn = Offline; name = "PLAYER"; code_input = "";
+    focus_code = false; status = ""; my_pid = 0; room_code = "KIWI-42"; players = [];
+    host = 0; toast = None; game = None; prank = Prank.create_store (); prank_input = "";
+    upload_chunks = []; upload_total = 0; vid_rx = Hashtbl.create 2; last_button = false }
+
+let now () = Unix.gettimeofday ()
+let toast ?(error = false) text = m.toast <- Some (text, error, now ())
+
+let host_arg = ref "127.0.0.1"
+let port_arg = ref 7777
+let offline_arg = ref false
+let smoke_arg = ref false
+
+let online () = match m.conn with Online c when not c.Net.closed -> Some c | _ -> None
+let send msg = match online () with Some c -> Net.send c msg | None -> ()
+let is_host () = match m.conn with Offline -> true | Online _ -> m.my_pid = m.host
+
+let my_player () = List.find_opt (fun (p : Protocol.player_info) -> p.pid = m.my_pid) m.players
+
+(* ---------------- game setup ---------------- *)
+
+let synth_offline_players () =
+  m.players <-
+    [ { Protocol.pid = 0; pname = m.name; chr = Some 0; ready = true;
+        vstatus = (if Hashtbl.mem m.prank 0 then Protocol.Has_video "LOCAL" else Protocol.No_video) } ];
+  m.host <- 0;
+  m.my_pid <- 0
+
+let new_game ~seed ~n ~assignments =
+  let maze = Maze.generate ~seed ~n in
+  let pid_of_section = Array.make n 0 in
+  let chr_of_section = Array.init n (fun i -> i) in
+  let name_of_section = Array.init n (fun i -> (Theme.character i).cname) in
+  let my_section = ref 0 in
+  List.iter
+    (fun (pid, section) ->
+      pid_of_section.(section) <- pid;
+      if pid = m.my_pid then my_section := section;
+      match List.find_opt (fun (p : Protocol.player_info) -> p.pid = pid) m.players with
+      | Some p ->
+        chr_of_section.(section) <- Option.value p.chr ~default:section;
+        name_of_section.(section) <- (Theme.character (Option.value p.chr ~default:section)).cname
+      | None -> ())
+    assignments;
+  let g =
+    { maze; seed; n; my_section = !my_section; chr_of_section; name_of_section; pid_of_section;
+      cursor = Physics.at maze.sections.(!my_section).spawn; trail = []; last_trail = 0.;
+      gate_open = Array.make (Array.length maze.gates) false;
+      opened_at = Array.make (Array.length maze.gates) 0.;
+      remote = []; finished = Array.make n false; finish_times = Array.make n 0.;
+      started_at = 0.; banner = None; pings = []; paused = None; last_cursor_send = 0.;
+      last_ping = 0.; loss = None; win_times = None; confetti = [] }
+  in
+  m.game <- Some g;
+  m.screen <- Game_state.Countdown (now ())
+
+let start_offline () =
+  synth_offline_players ();
+  new_game ~seed:(Rng.fresh_seed ()) ~n:1 ~assignments:[ (0, 0) ]
+
+let section_of_pid g pid =
+  let r = ref None in
+  Array.iteri (fun s p -> if p = pid then r := Some s) g.pid_of_section;
+  !r
+
+(* ---------------- networking ---------------- *)
+
+let connect_to_server () =
+  match online () with
+  | Some _ -> true
+  | None -> (
+    try
+      let c = Net.connect ~host:!host_arg ~port:!port_arg in
+      m.conn <- Online c;
+      Net.send c (Protocol.Hello { name = m.name; ver = Protocol.version });
+      true
+    with _ ->
+      m.status <- Printf.sprintf "COULD NOT REACH SERVER %s:%d" !host_arg !port_arg;
+      false)
+
+let open_gates_of_section g section =
+  Array.iter
+    (fun (gate : Maze.gate) ->
+      if gate.opener = section && not g.gate_open.(gate.gid) then begin
+        g.gate_open.(gate.gid) <- true;
+        g.opened_at.(gate.gid) <- now ()
+      end)
+    g.maze.gates
+
+let handle_finished g ~section ~time =
+  if not g.finished.(section) then begin
+    g.finished.(section) <- true;
+    g.finish_times.(section) <- time;
+    open_gates_of_section g section;
+    (* banner: {NAME} MADE IT! - {NAME2}, YOUR GATE IS OPEN *)
+    let gate_target =
+      Array.fold_left
+        (fun acc (gate : Maze.gate) ->
+          if gate.opener = section then Some g.name_of_section.(gate.owner) else acc)
+        None g.maze.gates
+    in
+    let base = Printf.sprintf "%s MADE IT!" g.name_of_section.(section) in
+    let text =
+      match gate_target with
+      | Some n2 -> Printf.sprintf "%s - %s, YOUR GATE IS OPEN" base n2
+      | None -> base
+    in
+    g.banner <- Some (text, now ())
+  end
+
+let handle_msg (msg : Protocol.msg) =
+  match msg with
+  | Protocol.Welcome { player_id; room_code } ->
+    m.my_pid <- player_id;
+    m.room_code <- room_code;
+    m.screen <- Game_state.Lobby
+  | Protocol.Reject { reason } ->
+    m.status <- reason;
+    toast ~error:true reason;
+    (match m.conn with Online c -> Net.close c | Offline -> ());
+    m.conn <- Offline;
+    m.screen <- Game_state.Title
+  | Protocol.Lobby_state { players; host } ->
+    m.players <- players;
+    m.host <- host
+  | Protocol.Toast { error; text } -> toast ~error text
+  | Protocol.Vid_meta { owner; fname; size; md5 } ->
+    Hashtbl.replace m.vid_rx owner (Buffer.create size, fname, size, md5)
+  | Protocol.Vid_data { owner; data_b64 } ->
+    (match Hashtbl.find_opt m.vid_rx owner with
+    | Some (buf, _, _, _) -> ( try Buffer.add_string buf (Protocol.b64_decode data_b64) with _ -> ())
+    | None -> ())
+  | Protocol.Vid_done { owner } ->
+    (match Hashtbl.find_opt m.vid_rx owner with
+    | Some (buf, fname, size, md5) ->
+      Hashtbl.remove m.vid_rx owner;
+      let bytes = Buffer.contents buf in
+      if String.length bytes = size && Prank.md5_hex bytes = md5 then begin
+        Prank.store_video m.prank ~owner ~fname bytes;
+        send (Protocol.Vid_ok { owner })
+      end
+    | None -> ())
+  | Protocol.Vid_ok _ -> ()
+  | Protocol.Start { seed; n; assignments } -> new_game ~seed ~n ~assignments
+  | Protocol.Cursors { cursors } ->
+    (match m.game with
+    | Some g ->
+      g.remote <-
+        List.filter_map
+          (fun (pid, x, y) ->
+            if pid = m.my_pid then None
+            else Option.map (fun s -> (s, x, y)) (section_of_pid g pid))
+          cursors
+    | None -> ())
+  | Protocol.Finished { player; time } ->
+    (match m.game with
+    | Some g -> (
+      match section_of_pid g player with
+      | Some section -> handle_finished g ~section ~time
+      | None -> ())
+    | None -> ())
+  | Protocol.Gate_open { gate; _ } ->
+    (match m.game with
+    | Some g ->
+      if not g.gate_open.(gate) then begin
+        g.gate_open.(gate) <- true;
+        g.opened_at.(gate) <- now ()
+      end
+    | None -> ())
+  | Protocol.Loss_all { culprit; video_owner; t } ->
+    (match m.game with
+    | Some g ->
+      let section = Option.value (section_of_pid g culprit) ~default:0 in
+      g.loss <- Some (section, video_owner, t);
+      m.screen <- Game_state.Loss_slam (now ())
+    | None -> ())
+  | Protocol.Win { times; _ } ->
+    (match m.game with
+    | Some g ->
+      g.win_times <- Some times;
+      let rng = Rng.create g.seed in
+      g.confetti <-
+        List.init 40 (fun i ->
+            ( float_of_int (Rng.int rng Theme.screen_w),
+              float_of_int (Theme.screen_h + Rng.int rng 400),
+              0.,
+              -.(60. +. float_of_int (Rng.int rng 61)),
+              g.chr_of_section.(i mod g.n),
+              Rng.bool rng ));
+      m.screen <- Game_state.Win_screen
+    | None -> ())
+  | Protocol.Ping { player; x; y } ->
+    (match m.game with
+    | Some g when player <> m.my_pid -> g.pings <- (x, y, now ()) :: g.pings
+    | _ -> ())
+  | Protocol.To_lobby ->
+    (* only meaningful on end screens; never yank someone out of a maze *)
+    (match m.screen with
+    | Game_state.Win_screen | Game_state.Blame_report ->
+      m.game <- None;
+      m.screen <- Game_state.Lobby
+    | _ -> ())
+  | Protocol.Pause { retry } ->
+    (match m.game with Some g -> g.paused <- Some retry | None -> ())
+  | Protocol.Resume -> ( match m.game with Some g -> g.paused <- None | None -> ())
+  | Protocol.Bye { player } ->
+    toast (Printf.sprintf "PLAYER %d LEFT THE MAZE - THEIR GATES AUTO-OPEN" (player + 1));
+    (match m.game with
+    | Some g -> (
+      match section_of_pid g player with
+      | Some s -> g.finished.(s) <- true (* section goes dormant *)
+      | None -> ())
+    | None -> ())
+  | _ -> ()
+
+let drain_network () =
+  match online () with
+  | Some c ->
+    List.iter handle_msg (Net.recv c);
+    (* dribble pending upload chunks: 4 x 64KB per frame *)
+    if m.upload_chunks <> [] then begin
+      let rec send_n n =
+        if n > 0 then
+          match m.upload_chunks with
+          | [] -> ()
+          | chunk :: rest ->
+            Net.send c (Protocol.Vid_data { owner = m.my_pid; data_b64 = chunk });
+            m.upload_chunks <- rest;
+            send_n (n - 1)
+      in
+      send_n 4;
+      if m.upload_chunks = [] then Net.send c (Protocol.Vid_done { owner = m.my_pid })
+    end;
+    Net.flush c;
+    if c.Net.closed then begin
+      m.conn <- Offline;
+      toast ~error:true "DISCONNECTED FROM SERVER";
+      m.screen <- Game_state.Title
+    end
+  | None -> ()
+
+(* ---------------- prank upload ---------------- *)
+
+let begin_upload path =
+  match Prank.validate path with
+  | Error reason -> toast ~error:true (Printf.sprintf "UPLOAD FAILED - %s" reason)
+  | Ok _size ->
+    let bytes = Prank.read_file path in
+    let fname = String.uppercase_ascii (Filename.basename path) in
+    (match m.conn with
+    | Offline ->
+      Prank.store_video m.prank ~owner:0 ~fname bytes;
+      synth_offline_players ();
+      toast "VIDEO ARMED. DON'T TOUCH ANY WALLS."
+    | Online c ->
+      (* keep a local copy too — the server only fans out to the others *)
+      Prank.store_video m.prank ~owner:m.my_pid ~fname bytes;
+      Net.send c
+        (Protocol.Vid_meta
+           { owner = m.my_pid; fname; size = String.length bytes; md5 = Prank.md5_hex bytes });
+      m.upload_chunks <- Prank.chunks_of_bytes bytes;
+      m.upload_total <- List.length m.upload_chunks)
+
+(* ---------------- per-screen input ---------------- *)
+
+let text_input_key c ~(target : string) ~max_len =
+  match c with
+  | '\b' | '\127' -> if target = "" then target else String.sub target 0 (String.length target - 1)
+  | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '_' | '.' | '/' | ' ' ->
+    if String.length target >= max_len then target
+    else target ^ String.make 1 (Char.uppercase_ascii c)
+  | _ -> target
+
+let handle_title_key c =
+  match c with
+  | '\t' -> m.focus_code <- not m.focus_code
+  | '\r' | '\n' -> ()
+  | _ ->
+    if m.focus_code then m.code_input <- text_input_key c ~target:m.code_input ~max_len:8
+    else m.name <- text_input_key c ~target:m.name ~max_len:8
+
+let handle_title_click pos =
+  if Render.button_hit Render.title_host_btn pos then begin
+    if !offline_arg then start_offline ()
+    else if connect_to_server () then m.status <- "CONNECTING..."
+    else start_offline () (* graceful cut line: no server -> solo *)
+  end
+  else if Render.button_hit Render.title_join_btn pos then begin
+    if !offline_arg then toast ~error:true "OFFLINE MODE - HOST A SOLO MAZE INSTEAD"
+    else if connect_to_server () then m.status <- "JOINING..."
+  end
+  else if Render.button_hit Render.title_code_field pos then m.focus_code <- true
+  else if Render.button_hit Render.title_name_field pos then m.focus_code <- false
+
+let handle_lobby_click pos =
+  (match List.find_index (fun i -> Render.button_hit (Render.lobby_card i) pos) [ 0; 1; 2; 3 ] with
+  | Some i -> send (Protocol.Pick_char { chr = i })
+  | None -> ());
+  if Render.button_hit Render.lobby_ready_btn pos then begin
+    let ready = match my_player () with Some p -> not p.ready | None -> true in
+    send (Protocol.Set_ready { ready })
+  end
+  else if Render.button_hit Render.lobby_prank_btn pos then m.screen <- Game_state.Prank_setup
+  else if Render.button_hit Render.lobby_copy_btn pos then
+    toast (Printf.sprintf "SHARE %s OUT LOUD - MAZE SCALES TO 1-4" m.room_code)
+  else if Render.button_hit Render.lobby_start_btn pos && is_host () then
+    send (Protocol.Request_start { harder = false; rematch = false })
+
+let handle_prank_click pos =
+  if Render.button_hit Render.prank_back_btn pos then m.screen <- Game_state.Lobby
+  else
+    List.iteri
+      (fun row (p : Protocol.player_info) ->
+        if p.pid = m.my_pid && Render.button_hit (Render.prank_action_btn ~row) pos then
+          if m.prank_input <> "" then begin
+            begin_upload m.prank_input;
+            m.prank_input <- ""
+          end
+          else toast "TYPE A FILE PATH IN THE BOX FIRST, THEN ENTER")
+      m.players
+
+let request_rematch ~harder =
+  match m.conn with
+  | Offline -> start_offline ()
+  | Online _ -> send (Protocol.Request_start { harder; rematch = true })
+
+let handle_endscreen_click pos ~win =
+  let back, other, lobby =
+    if win then (Render.win_back_btn, Some Render.win_harder_btn, Render.win_lobby_btn)
+    else (Render.blame_back_btn, None, Render.blame_lobby_btn)
+  in
+  if Render.button_hit back pos && is_host () then request_rematch ~harder:false
+  else if (match other with Some b -> Render.button_hit b pos | None -> false) && is_host () then
+    request_rematch ~harder:true
+  else if Render.button_hit lobby pos && is_host () then begin
+    m.game <- None;
+    send Protocol.Request_lobby; (* server echoes To_lobby so non-hosts follow *)
+    m.screen <- (match m.conn with Offline -> Game_state.Title | Online _ -> Game_state.Lobby)
+  end
+
+(* ---------------- playing tick (fixed 60Hz) ---------------- *)
+
+let local_loss g pos =
+  match m.conn with
+  | Offline ->
+    g.loss <- Some (g.my_section, (if Hashtbl.mem m.prank 0 then Some 0 else None), now () -. g.started_at);
+    m.screen <- Game_state.Loss_slam (now ())
+  | Online _ ->
+    let x, y = pos in
+    send (Protocol.Loss { x; y })
+
+let step_playing g =
+  if g.paused <> None then ()
+  else begin
+    let mx, my = Graphics.mouse_pos () in
+    let mouse = (float_of_int mx, float_of_int my) in
+    g.cursor <- Physics.step g.cursor ~mouse;
+    let t = now () in
+    (* trail: sample every 30ms, keep 5 *)
+    if t -. g.last_trail >= Game_state.trail_sample then begin
+      g.last_trail <- t;
+      g.trail <- g.cursor.pos :: (if List.length g.trail >= 5 then List.filteri (fun i _ -> i < 4) g.trail else g.trail)
+    end;
+    let me_finished = g.finished.(g.my_section) in
+    if not me_finished then begin
+      let in_grace =
+        t -. g.started_at < Physics.spawn_grace
+        || Collision.in_spawn_safe g.maze ~player:g.my_section g.cursor.pos
+      in
+      (if not in_grace then
+         match Collision.sweep g.maze ~gate_open:g.gate_open ~prev:g.cursor.prev ~pos:g.cursor.pos with
+         | Some (_, p) -> local_loss g p
+         | None -> ());
+      if Collision.at_goal g.maze ~player:g.my_section g.cursor.pos then begin
+        match m.conn with
+        | Offline ->
+          handle_finished g ~section:g.my_section ~time:(t -. g.started_at);
+          if Array.for_all (fun f -> f) g.finished then begin
+            g.win_times <- Some [ (0, g.finish_times.(0)) ];
+            let rng = Rng.create g.seed in
+            g.confetti <-
+              List.init 40 (fun _ ->
+                  ( float_of_int (Rng.int rng Theme.screen_w),
+                    float_of_int (Theme.screen_h + Rng.int rng 400),
+                    0., -.(60. +. float_of_int (Rng.int rng 61)),
+                    g.chr_of_section.(0), Rng.bool rng ));
+            m.screen <- Game_state.Win_screen
+          end
+        | Online _ -> send Protocol.Finish
+      end
+    end;
+    (* net send at 30Hz *)
+    if t -. g.last_cursor_send >= 1. /. 30. then begin
+      g.last_cursor_send <- t;
+      let x, y = g.cursor.pos in
+      send (Protocol.Cursor { x; y })
+    end;
+    g.pings <- List.filter (fun (_, _, at) -> t -. at < 0.5) g.pings
+  end
+
+let handle_playing_click g pos =
+  ignore pos;
+  let t = now () in
+  (* finished players roam as ghosts; click = cheer ping, rate-limit 1/s *)
+  if g.finished.(g.my_section) && t -. g.last_ping >= 1.0 then begin
+    g.last_ping <- t;
+    let x, y = g.cursor.pos in
+    g.pings <- (x, y, t) :: g.pings;
+    send (Protocol.Ping_emote { x; y })
+  end
+
+(* ---------------- drawing ---------------- *)
+
+let hud_statuses g =
+  Array.to_list
+    (Array.init g.n (fun s ->
+         if g.finished.(s) then Printf.sprintf "DONE %s" (Game_state.fmt_time g.finish_times.(s))
+         else "IN MAZE"))
+
+let draw_game g ~overlay_countdown =
+  Render.clear ();
+  Render.draw_maze_base g.maze ~dim_sections:g.finished;
+  Render.draw_pads g.maze ~finished:g.finished;
+  Render.draw_gates g.maze ~gate_open:g.gate_open ~opened_at:g.opened_at ~now:(now ());
+  (* remote cursors (cosmetic) *)
+  List.iter
+    (fun (section, x, y) ->
+      if section <> g.my_section then
+        Render.draw_cursor ~chr:g.chr_of_section.(section) ~ghost:g.finished.(section) ~speed:0.
+          ~trail:[] (x, y))
+    g.remote;
+  (* own cursor *)
+  Render.draw_cursor ~chr:g.chr_of_section.(g.my_section) ~ghost:g.finished.(g.my_section)
+    ~speed:(Physics.speed g.cursor) ~trail:g.trail g.cursor.pos;
+  List.iter (fun (x, y, at) -> Render.draw_ping (x, y) ~age:(now () -. at)) g.pings;
+  let elapsed = if overlay_countdown = None then now () -. g.started_at else 0. in
+  Render.draw_hud ~room_code:m.room_code
+    ~players:(Array.to_list g.chr_of_section)
+    ~statuses:(hud_statuses g) ~elapsed:(max 0. elapsed);
+  (match g.banner with
+  | Some (text, at) when now () -. at < Game_state.banner_duration ->
+    Render.draw_toast ~error:false text
+  | Some _ -> g.banner <- None
+  | None -> ());
+  (match overlay_countdown with
+  | Some label -> Render.draw_countdown_overlay label
+  | None -> ());
+  match g.paused with Some retry -> Render.draw_pause_overlay ~retry | None -> ()
+
+let blame_rows g culprit_section t =
+  List.init g.n (fun s ->
+      let name = g.name_of_section.(s) in
+      let line =
+        if s = culprit_section then Printf.sprintf "TOUCHED A WALL AT %s" (Game_state.fmt_time t)
+        else if g.finished.(s) then
+          Printf.sprintf "FINISHED - %s" (Game_state.fmt_time g.finish_times.(s))
+        else begin
+          let pos =
+            if s = g.my_section then g.cursor.pos
+            else
+              match List.find_opt (fun (rs, _, _) -> rs = s) g.remote with
+              | Some (_, x, y) -> (x, y)
+              | None -> g.maze.sections.(s).spawn
+          in
+          Printf.sprintf "SURVIVED %s - %d%% CLEARED" (Game_state.fmt_time t)
+            (Maze.progress_pct g.maze ~player:s pos)
+        end
+      in
+      { Render.br_chr = g.chr_of_section.(s); br_name = name; br_line = line;
+        br_culprit = s = culprit_section })
+
+let draw_current () =
+  (match m.screen with
+  | Game_state.Title ->
+    Render.draw_title ~name:m.name ~code:m.code_input ~focus_code:m.focus_code ~status:m.status
+  | Game_state.Lobby ->
+    let any_no_video =
+      List.exists (fun (p : Protocol.player_info) -> p.vstatus = Protocol.No_video) m.players
+    in
+    Render.draw_lobby ~room_code:m.room_code ~players:m.players ~me:(Some m.my_pid) ~host:m.host
+      ~any_no_video
+  | Game_state.Prank_setup ->
+    let uploading_pct =
+      if m.upload_total > 0 && m.upload_chunks <> [] then
+        Some ((m.upload_total - List.length m.upload_chunks) * 100 / m.upload_total)
+      else None
+    in
+    Render.draw_prank_setup ~players:m.players ~me:(Some m.my_pid) ~path_input:m.prank_input
+      ~uploading_pct
+  | Game_state.Countdown t0 ->
+    (match m.game with
+    | Some g ->
+      let label =
+        match Game_state.countdown_phase (now () -. t0) with
+        | Some i -> Game_state.countdown_labels.(i)
+        | None -> "GO!!"
+      in
+      draw_game g ~overlay_countdown:(Some label)
+    | None -> ())
+  | Game_state.Playing -> ( match m.game with Some g -> draw_game g ~overlay_countdown:None | None -> ())
+  | Game_state.Win_screen ->
+    (match m.game with
+    | Some g ->
+      let time =
+        match g.win_times with
+        | Some ts -> List.fold_left (fun a (_, t) -> max a t) 0. ts
+        | None -> 0.
+      in
+      let fastest =
+        match g.win_times with
+        | Some ((p0, t0) :: rest) ->
+          let pid, t = List.fold_left (fun (bp, bt) (p, t) -> if t < bt then (p, t) else (bp, bt)) (p0, t0) rest in
+          let s = Option.value (section_of_pid g pid) ~default:0 in
+          [ Printf.sprintf "FASTEST - %s %s" g.name_of_section.(s) (Game_state.fmt_time t) ]
+        | _ -> []
+      in
+      let gates = [ Printf.sprintf "GATES OPENED - %d" (Array.length g.maze.gates) ] in
+      let confetti =
+        List.map (fun (x, y, _, _, chr, kind) -> (x, y, chr, kind)) g.confetti
+      in
+      Render.draw_win ~n:g.n ~time ~seed:g.seed ~stats:(fastest @ gates) ~is_host:(is_host ())
+        ~confetti
+    | None -> ())
+  | Game_state.Loss_slam t0 ->
+    (match m.game with
+    | Some g ->
+      let culprit = match g.loss with Some (c, _, _) -> c | None -> 0 in
+      let shake =
+        if now () -. t0 < Game_state.shake_duration then
+          let rng = Rng.create (Int64.of_float ((now () -. t0) *. 240.)) in
+          (Rng.int rng 13 - 6, Rng.int rng 13 - 6)
+        else (0, 0)
+      in
+      Render.draw_loss_slam ~culprit:g.chr_of_section.(culprit) ~shake
+    | None -> ())
+  | Game_state.Loss_video -> () (* Prank.play draws synchronously in update *)
+  | Game_state.Blame_report ->
+    (match m.game with
+    | Some g ->
+      (match g.loss with
+      | Some (culprit, _, t) ->
+        let quip = Game_state.pick_quip g.seed g.name_of_section.(culprit) in
+        Render.draw_blame ~rows:(blame_rows g culprit t) ~quip ~is_host:(is_host ())
+      | None -> ())
+    | None -> ()));
+  (match m.toast with
+  | Some (text, error, at) when now () -. at < Game_state.toast_duration ->
+    Render.draw_toast ~error text
+  | Some _ -> m.toast <- None
+  | None -> ());
+  Render.present ()
+
+(* ---------------- state transitions driven by time ---------------- *)
+
+let update_screen () =
+  match m.screen with
+  | Game_state.Countdown t0 ->
+    (match Game_state.countdown_phase (now () -. t0) with
+    | None ->
+      (match m.game with Some g -> g.started_at <- now () | None -> ());
+      m.screen <- Game_state.Playing
+    | Some _ -> ())
+  | Game_state.Loss_slam t0 when now () -. t0 >= Game_state.slam_duration ->
+    (* beat 2: prank video, fullscreen, blocking (round is over) *)
+    (match m.game with
+    | Some g ->
+      let video_owner, culprit = match g.loss with Some (c, v, _) -> (v, c) | None -> (None, 0) in
+      let caption =
+        match video_owner with
+        | Some pid ->
+          let uploader =
+            match List.find_opt (fun (p : Protocol.player_info) -> p.pid = pid) m.players with
+            | Some p -> p.pname
+            | None -> "SOMEONE"
+          in
+          let fname =
+            match Hashtbl.find_opt m.prank pid with
+            | Some s -> s.Prank.fname
+            | None -> "AIRHORN_BABY.MP4"
+          in
+          Printf.sprintf "%s - UPLOADED BY %s" fname uploader
+        | None -> "AIRHORN_BABY.MP4 - HOUSE DEFAULT"
+      in
+      ignore culprit;
+      Prank.play m.prank ~video_owner ~caption;
+      m.screen <- Game_state.Blame_report
+    | None -> m.screen <- Game_state.Blame_report)
+  | _ -> ()
+
+(* ---------------- input pump ---------------- *)
+
+let handle_click pos =
+  match m.screen with
+  | Game_state.Title -> handle_title_click pos
+  | Game_state.Lobby -> handle_lobby_click pos
+  | Game_state.Prank_setup -> handle_prank_click pos
+  | Game_state.Playing -> ( match m.game with Some g -> handle_playing_click g pos | None -> ())
+  | Game_state.Win_screen -> handle_endscreen_click pos ~win:true
+  | Game_state.Blame_report -> handle_endscreen_click pos ~win:false
+  | _ -> ()
+
+let handle_key c =
+  match m.screen with
+  | Game_state.Title -> handle_title_key c
+  | Game_state.Prank_setup ->
+    if c = '\r' || c = '\n' then begin
+      if m.prank_input <> "" then begin
+        begin_upload m.prank_input;
+        m.prank_input <- ""
+      end
+    end
+    else m.prank_input <- text_input_key c ~target:m.prank_input ~max_len:80
+  | Game_state.Playing when c = '\027' ->
+    toast "YOU CAN'T PAUSE CO-OP - DON'T DIE"
+  | _ -> ()
+
+let pump_input () =
+  while Graphics.key_pressed () do
+    handle_key (Graphics.read_key ())
+  done;
+  let down = Graphics.button_down () in
+  if down && not m.last_button then begin
+    let x, y = Graphics.mouse_pos () in
+    handle_click (x, y)
+  end;
+  m.last_button <- down
+
+(* ---------------- smoke test: draw every screen once, exit ---------------- *)
+
+let smoke () =
+  m.players <-
+    [ { Protocol.pid = 0; pname = "AVA"; chr = Some 0; ready = true; vstatus = Protocol.Has_video "CAT.MP4" };
+      { Protocol.pid = 1; pname = "BEN"; chr = Some 1; ready = false; vstatus = Protocol.Uploading 40 };
+      { Protocol.pid = 2; pname = "CLEO"; chr = Some 2; ready = true; vstatus = Protocol.Default_video } ];
+  m.my_pid <- 0;
+  m.host <- 0;
+  synth_offline_players ();
+  m.players <-
+    [ { Protocol.pid = 0; pname = "AVA"; chr = Some 0; ready = true; vstatus = Protocol.No_video };
+      { Protocol.pid = 1; pname = "BEN"; chr = Some 1; ready = false; vstatus = Protocol.Uploading 40 } ];
+  new_game ~seed:42L ~n:2 ~assignments:[ (0, 0); (1, 1) ];
+  let g = Option.get m.game in
+  g.started_at <- now ();
+  handle_finished g ~section:1 ~time:41.;
+  let screens =
+    [ Game_state.Title; Game_state.Lobby; Game_state.Prank_setup; Game_state.Countdown (now ());
+      Game_state.Playing; Game_state.Win_screen; Game_state.Loss_slam (now ());
+      Game_state.Blame_report ]
+  in
+  List.iteri
+    (fun i s ->
+      m.screen <- s;
+      (match s with
+      | Game_state.Win_screen -> g.win_times <- Some [ (0, 30.); (1, 41.) ]
+      | Game_state.Loss_slam _ | Game_state.Blame_report -> g.loss <- Some (0, None, 12.3)
+      | _ -> ());
+      draw_current ();
+      (* SMOKE_SHOTS=<dir> saves a screenshot per screen (needs imagemagick) *)
+      (match Sys.getenv_opt "SMOKE_SHOTS" with
+      | Some dir ->
+        ignore (Sys.command (Printf.sprintf "import -window root %s/screen%02d.png 2>/dev/null" dir i))
+      | None -> ());
+      Unix.sleepf 0.15)
+    screens;
+  print_endline "smoke ok"
+
+(* ---------------- main ---------------- *)
+
+let () =
+  (Sys.set_signal Sys.sigpipe Sys.Signal_ignore [@alert "-unsafe_multidomain"]);
+  let args =
+    [ ("--offline", Arg.Set offline_arg, "solo offline mode (slice 1 — always works)");
+      ("--host", Arg.Set_string host_arg, "server host (default 127.0.0.1)");
+      ("--port", Arg.Set_int port_arg, "server port (default 7777)");
+      ("--name", Arg.String (fun s -> m.name <- String.uppercase_ascii s), "nickname");
+      ("--smoke", Arg.Set smoke_arg, "draw all screens once and exit") ]
+  in
+  Arg.parse args (fun _ -> ()) "steady client";
+  Graphics.open_graph (Printf.sprintf " %dx%d" Theme.screen_w Theme.screen_h);
+  Graphics.set_window_title "STEADY!";
+  Graphics.auto_synchronize false;
+  if !smoke_arg then smoke ()
+  else begin
+    let last = ref (now ()) in
+    let acc = ref 0. in
+    while true do
+      let t = now () in
+      acc := !acc +. (t -. !last);
+      last := t;
+      pump_input ();
+      drain_network ();
+      (* fixed 60Hz physics steps, accumulator style *)
+      while !acc >= tick do
+        acc := !acc -. tick;
+        match (m.screen, m.game) with
+        | Game_state.Playing, Some g -> step_playing g
+        | _ -> ()
+      done;
+      update_screen ();
+      draw_current ();
+      Unix.sleepf 0.004
+    done
+  end

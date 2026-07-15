@@ -1,0 +1,3 @@
+(library
+ (name steady)
+ (libraries graphics yojson unix))

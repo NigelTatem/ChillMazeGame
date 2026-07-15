@@ -1,0 +1,9 @@
+(executable
+ (name client)
+ (modules client)
+ (libraries steady graphics unix))
+
+(executable
+ (name server)
+ (modules server)
+ (libraries steady unix))
