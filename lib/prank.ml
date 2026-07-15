@@ -105,7 +105,10 @@ let url_filename url =
 let fetch_url url =
   if not (command_exists "curl") then Error "NO CURL ON THIS MACHINE"
   else begin
-    let dest = Filename.concat (Lazy.force work_dir) ("dl-" ^ url_filename url) in
+    (* own subdir so the basename stays clean — it becomes the shown fname *)
+    let dl_dir = Filename.concat (Lazy.force work_dir) "dl" in
+    (try Unix.mkdir dl_dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+    let dest = Filename.concat dl_dir (url_filename url) in
     let cmd =
       Printf.sprintf "curl -fsSL --max-time 30 --max-filesize %d -o %s %s 2>/dev/null" max_bytes
         (Filename.quote dest) (Filename.quote url)
