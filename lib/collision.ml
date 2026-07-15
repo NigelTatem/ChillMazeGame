@@ -63,3 +63,8 @@ let in_spawn_safe (maze : Maze.t) ~player (px, py) =
   let sx, sy = maze.sections.(player).spawn in
   let dx = px -. sx and dy = py -. sy in
   sqrt ((dx *. dx) +. (dy *. dy)) < Maze.spawn_safe_radius
+
+let at_key (maze : Maze.t) ~player (px, py) =
+  let kx, ky = maze.sections.(player).key in
+  let dx = px -. kx and dy = py -. ky in
+  sqrt ((dx *. dx) +. (dy *. dy)) < Maze.key_radius

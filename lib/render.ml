@@ -157,40 +157,66 @@ let draw_maze_base (m : Maze.t) ~dim_sections =
       outlined_round_rect ~fill:wall_fill ~outline:ink ~t:2 r.x r.y r.w r.h Maze.corner_radius)
     m.walls
 
-let draw_pads (m : Maze.t) ~finished =
+(* [keys] = per-section key collected; a goal stays "locked" (tint + dashed
+   ring) until its key is grabbed. The goal pad pulses gently, stepped.
+   [chars] maps section -> picked character, so pads match the mascot the
+   player actually chose (not just their section index). *)
+let draw_pads (m : Maze.t) ~finished ~keys ~chars ~now =
   Array.iter
     (fun (s : Maze.section) ->
+      let chr = chars.(s.player) in
       let sx, sy = s.spawn and gx, gy = s.goal in
       (* spawn pad: dashed circle in owner color *)
-      dashed_circle (char_color s.player) (int_of_float sx) (int_of_float sy)
+      dashed_circle (char_color chr) (int_of_float sx) (int_of_float sy)
         (int_of_float Maze.spawn_safe_radius);
       (* goal pad: filled circle in owner color, owner shape punched out in paper *)
       let cx = int_of_float gx and cy = int_of_float gy in
-      let color = if finished.(s.player) then char_tint50 s.player else char_color s.player in
-      fill_circle color cx cy (int_of_float Maze.goal_radius);
-      let c = Theme.character s.player in
+      let locked = (not keys.(s.player)) && not finished.(s.player) in
+      let color = if finished.(s.player) || locked then char_tint50 chr else char_color chr in
+      let pulse = if int_of_float (now *. 2.) mod 2 = 0 then 0 else 3 in
+      let r = int_of_float Maze.goal_radius + if finished.(s.player) then 0 else pulse in
+      fill_circle color cx cy r;
+      let c = Theme.character chr in
       (match c.shape with
       | Theme.Circle -> fill_circle paper cx cy 12
       | Theme.RoundSquare -> fill_round_rect paper (cx - 11) (cy - 11) 22 22 6
       | Theme.Triangle -> fill_triangle paper (cx, cy + 12) (cx - 12, cy - 10) (cx + 12, cy - 10)
-      | Theme.Diamond -> fill_diamond paper cx cy 13))
+      | Theme.Diamond -> fill_diamond paper cx cy 13);
+      if locked then begin
+        dashed_circle ink_soft cx cy (r + 6);
+        text_centered ink_soft ~scale:Theme.scale_small cx (cy - r - 16) "NEEDS KEY"
+      end;
+      (* the key pickup: little key shape in owner color, blinking ring *)
+      if locked then begin
+        let kx, ky = s.key in
+        let kx = int_of_float kx and ky = int_of_float ky in
+        if int_of_float (now *. 2.5) mod 2 = 0 then
+          dashed_circle (char_color chr) kx ky (int_of_float Maze.key_radius);
+        fill_circle ink (kx - 4) ky 8;
+        fill_circle (char_color chr) (kx - 4) ky 5;
+        Graphics.set_color ink;
+        Graphics.fill_rect (kx + 2) (ky - 2) 12 4;
+        Graphics.fill_rect (kx + 8) (ky - 6) 3 4;
+        Graphics.fill_rect (kx + 12) (ky - 6) 3 4
+      end)
     m.sections
 
 (* Gate: 12px dashed bar in the OPENER's color; dashes scroll 12px / 0.9s.
    While opening (within the fade window) we step through tints; open gates
    rest at tint75. *)
-let draw_gates (m : Maze.t) ~gate_open ~opened_at ~now =
+let draw_gates (m : Maze.t) ~gate_open ~opened_at ~chars ~names ~now =
   Array.iter
     (fun (g : Maze.gate) ->
+      let ochr = chars.(g.opener) in
       let r = g.grect in
-      let base = char_color g.opener in
+      let base = char_color ochr in
       let color =
         if not gate_open.(g.gid) then base
         else begin
           let dt = now -. opened_at.(g.gid) in
           if dt < Game_state.gate_fade_duration /. 3. then base
-          else if dt < Game_state.gate_fade_duration *. 2. /. 3. then char_tint50 g.opener
-          else char_tint75 g.opener
+          else if dt < Game_state.gate_fade_duration *. 2. /. 3. then char_tint50 ochr
+          else char_tint75 ochr
         end
       in
       Graphics.set_color color;
@@ -214,10 +240,21 @@ let draw_gates (m : Maze.t) ~gate_open ~opened_at ~now =
           y := !y + 24
         done
       end;
+      (* sparkle burst for half a second after a gate opens *)
+      (if gate_open.(g.gid) then
+         let dt = now -. opened_at.(g.gid) in
+         if dt < 0.5 then begin
+           let ccx = r.x + (r.w / 2) and ccy = r.y + (r.h / 2) in
+           let d = 14 + (int_of_float (dt /. 0.5 *. 3.) * 10) in
+           Graphics.set_color (char_tint50 ochr);
+           List.iter
+             (fun (ox, oy) -> Graphics.fill_rect (ccx + (ox * d) - 3) (ccy + (oy * d) - 3) 6 6)
+             [ (1, 1); (1, -1); (-1, 1); (-1, -1); (0, 1); (0, -1); (1, 0); (-1, 0) ]
+         end);
       (* tag *)
       let label =
         if gate_open.(g.gid) then "GATE OPEN!"
-        else Printf.sprintf "WAITS FOR %s" (Theme.character g.opener).cname
+        else Printf.sprintf "WAITS FOR %s" names.(g.opener)
       in
       let cx = r.x + (r.w / 2) and cy = r.y + (r.h / 2) + 22 in
       text_centered (if gate_open.(g.gid) then ink_soft else ink) ~scale:Theme.scale_small cx cy label)
@@ -288,26 +325,45 @@ let title_join_btn = { bx = cx + 40; by = 280; bw = 300; bh = 72; blabel = "JOIN
 let title_name_field = { bx = cx - 340; by = 200; bw = 300; bh = 48; blabel = "" }
 let title_code_field = { bx = cx + 40; by = 200; bw = 300; bh = 48; blabel = "" }
 
-let draw_title ~name ~code ~focus_code ~status =
+(* Text input field: label on top, placeholder when empty, blinking caret
+   when focused — so it reads as "type here", not as a button. *)
+let draw_field field ~label ~value ~placeholder ~focused ~caret_on =
+  let f = field in
+  outlined_round_rect ~fill:paper ~outline:(if focused then ink else ink_soft) ~t:2 f.bx f.by f.bw
+    f.bh 12;
+  text ink_soft ~scale:Theme.scale_small (f.bx + 6) (f.by + f.bh + 10) label;
+  let empty = value = "" in
+  let disp = if empty then placeholder else value in
+  let scale = Theme.scale_label in
+  let color = if empty then ink_soft else ink in
+  text_centered color ~scale (f.bx + (f.bw / 2)) (f.by + (f.bh / 2)) disp;
+  if focused && caret_on then begin
+    let w = Font.text_width ~scale disp in
+    let cx0 = f.bx + (f.bw / 2) + (w / 2) + 6 in
+    Graphics.set_color ink;
+    Graphics.fill_rect cx0 (f.by + 12) (scale + 1) (f.bh - 24)
+  end
+
+let draw_title ~name ~code ~focus_code ~status ~time =
   clear ();
-  text_centered ~shear:0.05 ink ~scale:Theme.scale_slam cx 600 "STEADY!";
-  text_centered ink_soft ~scale:Theme.scale_small cx 520 "A CO-OP MAZE ABOUT NOT TOUCHING THINGS";
+  (* logo wobbles: shear flips every 0.8s, stepped (no easing) *)
+  let sh = if int_of_float (time /. 0.8) mod 2 = 0 then 0.05 else -0.03 in
+  text_centered ~shear:sh ink ~scale:Theme.scale_slam cx 620 "STEADY!";
+  text_centered ink_soft ~scale:Theme.scale_small cx 540 (Game_state.tagline_at time);
+  (* the four mascots bob in a row under the tagline *)
+  for i = 0 to 3 do
+    let bob = [| 0; 5; 9; 5 |].((int_of_float (time *. 3.) + i) mod 4) in
+    mascot ~size:16 ~chr:i (cx - 135 + (i * 90)) (455 + bob)
+  done;
   draw_button Primary title_host_btn;
   draw_button Secondary title_join_btn;
-  (* join code field sits under the JOIN button *)
-  let f = title_code_field in
-  outlined_round_rect
-    ~fill:paper ~outline:(if focus_code then ink else ink_soft) ~t:2 f.bx f.by f.bw f.bh 12;
-  let code_disp = if code = "" then "KIWI-__" else code in
-  text_centered (if code = "" then ink_soft else ink) ~scale:Theme.scale_label
-    (f.bx + (f.bw / 2)) (f.by + (f.bh / 2)) code_disp;
-  let nf = title_name_field in
-  outlined_round_rect
-    ~fill:paper ~outline:(if focus_code then ink_soft else ink) ~t:2 nf.bx nf.by nf.bw nf.bh 12;
-  text_centered ink ~scale:Theme.scale_label (nf.bx + (nf.bw / 2)) (nf.by + (nf.bh / 2))
-    (if name = "" then "TYPE A NICKNAME" else name);
+  let caret_on = int_of_float (time *. 2.5) mod 2 = 0 in
+  draw_field title_name_field ~label:"YOUR NAME" ~value:name ~placeholder:"TYPE A NICKNAME"
+    ~focused:(not focus_code) ~caret_on;
+  draw_field title_code_field ~label:"ROOM CODE" ~value:code ~placeholder:"KIWI-__"
+    ~focused:focus_code ~caret_on;
   text_centered ink_soft ~scale:Theme.scale_small cx 140
-    "CLICK A FIELD, TYPE TO EDIT. TAB SWITCHES. MAX 8 CHARS.";
+    "CLICK A FIELD, TYPE TO EDIT. TAB SWITCHES.";
   text_centered ink_soft ~scale:Theme.scale_small cx 60 status
 
 (* S1 Lobby *)
@@ -322,14 +378,14 @@ let lobby_ready_btn = { bx = 340; by = 40; bw = 200; bh = 60; blabel = "READY" }
 let lobby_start_btn = { bx = Theme.screen_w - 320; by = 40; bw = 280; bh = 60; blabel = "START MAZE" }
 let lobby_copy_btn = { bx = 320; by = Theme.screen_h - 64; bw = 180; bh = 48; blabel = "COPY CODE" }
 
-let draw_lobby ~room_code ~players ~me ~host ~any_no_video =
+let draw_lobby ~room_code ~players ~me ~host ~any_no_video ~solo =
   clear ();
   ignore (chip 40 (Theme.screen_h - 64) room_code);
-  draw_button ~scale:Theme.scale_small Secondary lobby_copy_btn;
+  if not solo then draw_button ~scale:Theme.scale_small Secondary lobby_copy_btn;
   let joined = List.length players in
   text (if joined = 4 then poppy else ink) ~scale:Theme.scale_label (Theme.screen_w - 260)
     (Theme.screen_h - 52)
-    (Printf.sprintf "%d/4 JOINED" joined);
+    (if solo then "SOLO RUN" else Printf.sprintf "%d/4 JOINED" joined);
   (* character cards *)
   for i = 0 to 3 do
     let card = lobby_card i in
@@ -408,7 +464,8 @@ let draw_lobby ~room_code ~players ~me ~host ~any_no_video =
     text_centered ink_soft ~scale:Theme.scale_small (lobby_start_btn.bx + (lobby_start_btn.bw / 2))
       (lobby_start_btn.by + 30) "HOST STARTS THE MAZE";
   text_centered ink_soft ~scale:Theme.scale_small cx 130
-    "START UNLOCKS WHEN EVERYONE IS READY. SHARE THE CODE - MAZE SCALES TO 1-4."
+    (if solo then "IT'S JUST YOU AND THE WALLS. ARM A PRANK FOR FUTURE-YOU, THEN START."
+     else "START UNLOCKS WHEN EVERYONE IS READY. SHARE THE CODE - MAZE SCALES TO 1-4.")
 
 (* S2 Prank setup *)
 let prank_back_btn = { bx = 40; by = 40; bw = 180; bh = 60; blabel = "BACK" }
@@ -465,25 +522,34 @@ let win_back_btn = { bx = cx - 470; by = 100; bw = 300; bh = 72; blabel = "RUN I
 let win_harder_btn = { bx = cx - 150; by = 100; bw = 300; bh = 72; blabel = "HARDER MAZE" }
 let win_lobby_btn = { bx = cx + 170; by = 100; bw = 300; bh = 72; blabel = "LOBBY" }
 
-let draw_win ~n ~time ~seed ~stats ~is_host ~confetti =
+let draw_win ~n ~chars ~time ~seed ~flavor ~quip ~stats ~is_host ~confetti ~now =
   clear ();
   List.iter
     (fun (x, y, chr, kind) ->
-      if kind then fill_circle (char_color chr) (int_of_float x) (int_of_float y) 6
-      else begin
+      let xi = int_of_float x and yi = int_of_float y in
+      match kind mod 3 with
+      | 0 -> fill_circle (char_color chr) xi yi 6
+      | 1 ->
         Graphics.set_color (char_color chr);
-        Graphics.fill_rect (int_of_float x) (int_of_float y) 10 10
-      end)
+        Graphics.fill_rect xi yi 10 10
+      | _ -> fill_diamond (char_color chr) xi yi 7)
     confetti;
   text_centered ~shear:0.05 ink ~scale:Theme.scale_slam cx 560 "ESCAPED!!";
   text_centered ink_soft ~scale:Theme.scale_label cx 460
-    (Printf.sprintf "ALL %d MADE IT. %s. MAZE #%Ld" n (Game_state.fmt_time time) seed);
+    (Printf.sprintf "ALL %d MADE IT. %s. MAZE #%04d (%s)" n (Game_state.fmt_time time)
+       (Maze.short_id seed) flavor);
+  text_centered ink_soft ~scale:Theme.scale_small cx 400 quip;
   let x = ref (cx - (List.fold_left (fun a s -> a + Font.text_width ~scale:2 s + 34) 0 stats / 2)) in
   List.iter
     (fun s ->
       let w = chip ~fg:ink ~bg:paper_dim !x 320 s in
       x := !x + w + 10)
     stats;
+  (* the winners take a bow, bobbing *)
+  for i = 0 to n - 1 do
+    let bob = [| 0; 6; 10; 6 |].((int_of_float (now *. 3.) + i) mod 4) in
+    mascot ~size:16 ~chr:chars.(i) (cx - (((n - 1) * 90) / 2) + (i * 90)) (230 + bob)
+  done;
   if is_host then begin
     draw_button Primary win_back_btn;
     draw_button Secondary win_harder_btn;
@@ -526,9 +592,45 @@ let draw_blame ~rows ~quip ~is_host =
   end
   else text_centered ink_soft ~scale:Theme.scale_small cx 90 "WAITING FOR HOST..."
 
-(* Countdown overlay: maze visible, input locked. *)
-let draw_countdown_overlay label =
-  text_centered ink ~scale:Theme.scale_title cx (Theme.screen_h / 2) label
+(* Countdown overlay: maze visible, input locked. Each beat slams in big and
+   steps down in 3 stages (stepped motion, no easing), on a paper plate so it
+   reads over the maze. *)
+let draw_countdown_overlay label ~beat_elapsed =
+  let step = min 2 (int_of_float (beat_elapsed /. Game_state.countdown_step *. 3.)) in
+  let scale = [| 10; 9; 8 |].(step) in
+  let w = Font.text_width ~scale label + 100 in
+  let h = Font.text_height ~scale + 60 in
+  let y = (Theme.screen_h / 2) - (h / 2) in
+  outlined_round_rect ~fill:paper ~outline:ink ~t:4 (cx - (w / 2)) y w h (h / 2);
+  text_centered ink ~scale cx (Theme.screen_h / 2) label
+
+(* GO!! flashes over the maze the instant control unlocks — the race is on. *)
+let draw_go_flash ~elapsed =
+  let shake =
+    if elapsed < 0.15 then
+      let r = Rng.create (Int64.of_float (elapsed *. 240.)) in
+      (Rng.int r 13 - 6, Rng.int r 13 - 6)
+    else (0, 0)
+  in
+  let ox, oy = shake in
+  let label = "GO!!" in
+  let scale = 14 in
+  let w = Font.text_width ~scale label + 120 in
+  let h = Font.text_height ~scale + 70 in
+  let y = (Theme.screen_h / 2) - (h / 2) + oy in
+  outlined_round_rect ~fill:poppy ~outline:ink ~t:4 (cx - (w / 2) + ox) y w h (h / 2);
+  text_centered ~shear:(-0.06) paper ~scale (cx + ox) ((Theme.screen_h / 2) + oy) label
+
+(* Shown while the cursor is pinned at spawn, waiting for the mouse. *)
+let draw_engage_hint (sx, sy) ~name ~now =
+  let x = int_of_float sx and y = int_of_float sy in
+  if int_of_float (now *. 3.) mod 2 = 0 then
+    dashed_circle poppy x y (int_of_float Maze.spawn_safe_radius + 8);
+  let msg = Printf.sprintf "MOUSE HERE, %s!" name in
+  let half = (Font.text_width ~scale:Theme.scale_small msg / 2) + 8 in
+  let tx = max half (min (Theme.screen_w - half) x) in
+  let ty = if y > 660 then y - 58 else y + 52 in
+  text_centered ink ~scale:Theme.scale_small tx ty msg
 
 (* Toast: one slot, bottom-center. error = poppy, info = paper. *)
 let draw_toast ~error msg =

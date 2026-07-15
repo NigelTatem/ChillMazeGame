@@ -34,14 +34,31 @@ type section = {
   grid : bool array array; (* grid.(ty).(tx), true = wall *)
   spawn : float * float;   (* px center; safe radius 34 *)
   goal : float * float;    (* px center; pad radius 32 *)
+  key : float * float;     (* px center of the key pickup; radius 18 *)
   dist : int array array;  (* BFS depth from spawn per cell, -1 unreachable *)
   goal_depth : int;
   path : (int * int) list; (* solution path, spawn cell -> goal cell *)
 }
 
+(* Generator flavors, chosen deterministically from the seed so every run
+   feels a little different: Classic = uniform backtracker, Halls = bias
+   toward continuing straight (long corridors), Twisty = bias toward turning
+   (tight zigzags). Same skeleton, so solvability guarantees are unchanged. *)
+type flavor = Classic | Halls | Twisty
+
+let flavor_name = function
+  | Classic -> "THE CLASSIC"
+  | Halls -> "THE LONG HALLS"
+  | Twisty -> "THE TWISTER"
+
+(* Short human-friendly maze number for HUD/win copy (full seed is an int64
+   eyesore; this is display-only, the real seed still drives generation). *)
+let short_id seed = Int64.to_int (Int64.rem (Int64.abs seed) 10_000L)
+
 type t = {
   seed : int64;
   n : int;
+  flavor : flavor;
   sections : section array;
   walls : rect array;    (* rounded islands, radius 8, wall_fill *)
   dividers : rect array; (* solid ink margins between/around sections *)
@@ -52,6 +69,7 @@ let wall_thick = 16
 let corner_radius = 8
 let goal_radius = 32.
 let spawn_safe_radius = 34.
+let key_radius = 18.
 let play_h = 720
 
 (* ---- tile-grid geometry -------------------------------------------------- *)
@@ -68,19 +86,30 @@ let cell_center s (cx, cy) =
 
 (* ---- generation ---------------------------------------------------------- *)
 
-let carve rng ~cols ~rows =
+let carve rng ~flavor ~cols ~rows =
   let grid = Array.make_matrix ((2 * rows) + 1) ((2 * cols) + 1) true in
   let visited = Array.make_matrix rows cols false in
   let carve_cell (cx, cy) = grid.((2 * cy) + 1).((2 * cx) + 1) <- false in
   let carve_between (x1, y1) (x2, y2) = grid.(y1 + y2 + 1).(x1 + x2 + 1) <- false in
+  (* stack entries carry the direction we entered the cell by, for bias *)
   let stack = Stack.create () in
   visited.(0).(0) <- true;
   carve_cell (0, 0);
-  Stack.push (0, 0) stack;
+  Stack.push ((0, 0), None) stack;
   while not (Stack.is_empty stack) do
-    let cx, cy = Stack.top stack in
+    let (cx, cy), came = Stack.top stack in
     let dirs = [| (0, -1); (0, 1); (-1, 0); (1, 0) |] in
     Rng.shuffle rng dirs;
+    let dirs =
+      match (flavor, came) with
+      | Halls, Some d when Rng.int rng 100 < 70 ->
+        Array.of_list (d :: List.filter (fun x -> x <> d) (Array.to_list dirs))
+      | Twisty, Some (dx, dy) when Rng.int rng 100 < 70 ->
+        let perp (ax, ay) = (ax, ay) <> (dx, dy) && (ax, ay) <> (-dx, -dy) in
+        let l = Array.to_list dirs in
+        Array.of_list (List.filter perp l @ List.filter (fun d -> not (perp d)) l)
+      | _ -> dirs
+    in
     let next =
       Array.fold_left
         (fun acc (dx, dy) ->
@@ -89,17 +118,17 @@ let carve rng ~cols ~rows =
           | None ->
             let nx = cx + dx and ny = cy + dy in
             if nx >= 0 && nx < cols && ny >= 0 && ny < rows && not visited.(ny).(nx)
-            then Some (nx, ny)
+            then Some (nx, ny, (dx, dy))
             else None)
         None dirs
     in
     match next with
     | None -> ignore (Stack.pop stack)
-    | Some (nx, ny) ->
+    | Some (nx, ny, d) ->
       visited.(ny).(nx) <- true;
       carve_cell (nx, ny);
       carve_between (cx, cy) (nx, ny);
-      Stack.push (nx, ny) stack
+      Stack.push ((nx, ny), Some d) stack
   done;
   grid
 
@@ -160,12 +189,12 @@ let layout n =
   in
   (bounds, pitch, corridor)
 
-let gen_section rng ~player ~bounds ~pitch ~corridor =
+let gen_section rng ~flavor ~player ~bounds ~pitch ~corridor =
   let cols = max 2 ((bounds.w - wall_thick) / pitch) in
   let rows = max 2 ((bounds.h - wall_thick) / pitch) in
   let gw = grid_px_size ~pitch cols and gh = grid_px_size ~pitch rows in
   let origin = (bounds.x + ((bounds.w - gw) / 2), bounds.y + ((bounds.h - gh) / 2)) in
-  let grid = carve rng ~cols ~rows in
+  let grid = carve rng ~flavor ~cols ~rows in
   (* spawn = random bottom-band cell; goal = farthest top-band cell by BFS. *)
   let spawn_cell = (Rng.int rng cols, 0) in
   let dist, parent = bfs grid ~cols ~rows spawn_cell in
@@ -177,17 +206,40 @@ let gen_section rng ~player ~bounds ~pitch ~corridor =
     done;
     (fst !best, rows - 1)
   in
+  let goal_depth = dist.(snd goal_cell).(fst goal_cell) in
+  let path = path_to parent goal_cell in
+  (* key pickup: a reachable cell OFF the solution path, mid-to-deep (40-100%
+     of goal depth) so it's a real detour; fallback = the path's midpoint. *)
+  let key_cell =
+    let on_path = Hashtbl.create 32 in
+    List.iter (fun c -> Hashtbl.replace on_path c ()) path;
+    let lo = max 2 (goal_depth * 2 / 5) in
+    let cands = ref [] in
+    for cy = 0 to rows - 1 do
+      for cx = 0 to cols - 1 do
+        let d = dist.(cy).(cx) in
+        if d >= lo && d <= goal_depth && not (Hashtbl.mem on_path (cx, cy)) then
+          cands := (cx, cy) :: !cands
+      done
+    done;
+    match !cands with
+    | [] -> List.nth path (List.length path / 2)
+    | l ->
+      let arr = Array.of_list (List.rev l) in
+      arr.(Rng.int rng (Array.length arr))
+  in
   let s =
     { player; bounds; origin; cols; rows; pitch; corridor; grid;
-      spawn = (0., 0.); goal = (0., 0.); dist;
-      goal_depth = dist.(snd goal_cell).(fst goal_cell);
-      path = path_to parent goal_cell }
+      spawn = (0., 0.); goal = (0., 0.); key = (0., 0.); dist; goal_depth; path }
   in
-  { s with spawn = cell_center s spawn_cell; goal = cell_center s goal_cell }
+  { s with
+    spawn = cell_center s spawn_cell;
+    goal = cell_center s goal_cell;
+    key = cell_center s key_cell }
 
 (* Regenerate up to 8 times aiming for the spec'd solution-path length,
    keeping the attempt whose path length is closest to the target range. *)
-let gen_section_tuned rng ~player ~bounds ~pitch ~corridor ~path_range:(lo, hi) =
+let gen_section_tuned rng ~flavor ~player ~bounds ~pitch ~corridor ~path_range:(lo, hi) =
   let badness s =
     let len = s.goal_depth in
     if len >= lo && len <= hi then 0 else min (abs (len - lo)) (abs (len - hi))
@@ -195,10 +247,10 @@ let gen_section_tuned rng ~player ~bounds ~pitch ~corridor ~path_range:(lo, hi) 
   let rec go best attempts =
     if attempts >= 8 || badness best = 0 then best
     else
-      let cand = gen_section rng ~player ~bounds ~pitch ~corridor in
+      let cand = gen_section rng ~flavor ~player ~bounds ~pitch ~corridor in
       go (if badness cand < badness best then cand else best) (attempts + 1)
   in
-  go (gen_section rng ~player ~bounds ~pitch ~corridor) 1
+  go (gen_section rng ~flavor ~player ~bounds ~pitch ~corridor) 1
 
 (* ---- wall islands (greedy rectangle merge over wall tiles) --------------- *)
 
@@ -326,12 +378,14 @@ let generate ~seed ~n =
   if n < 1 || n > 4 then invalid_arg "Maze.generate: n must be 1..4";
   let rec attempt round =
     let rng = Rng.create (Int64.add seed (Int64.of_int (round * 1_000_003))) in
+    let flavor = match Rng.int rng 3 with 0 -> Classic | 1 -> Halls | _ -> Twisty in
     let bounds, pitch, corridor = layout n in
     let path_range = if n = 1 then (22, 30) else (16, 22) in
     let sections =
       Array.of_list
         (List.mapi
-           (fun player b -> gen_section_tuned rng ~player ~bounds:b ~pitch ~corridor ~path_range)
+           (fun player b ->
+             gen_section_tuned rng ~flavor ~player ~bounds:b ~pitch ~corridor ~path_range)
            bounds)
     in
     let gates =
@@ -344,15 +398,15 @@ let generate ~seed ~n =
             place_gate rng sections.(perm.(i + 1)) ~gid:i ~opener:perm.(i))
       end
     in
-    if solvable sections gates || round >= 8 then (sections, gates)
+    if solvable sections gates || round >= 8 then (flavor, sections, gates)
     else attempt (round + 1)
   in
-  let sections, gates = attempt 0 in
+  let flavor, sections, gates = attempt 0 in
   let walls = Array.of_list (Array.to_list sections |> List.concat_map islands_of_section) in
   let dividers =
     Array.of_list (Array.to_list sections |> List.concat_map dividers_of_section)
   in
-  { seed; n; sections; walls; dividers; gates }
+  { seed; n; flavor; sections; walls; dividers; gates }
 
 (* Percent of the section cleared, for the blame report: BFS depth of the
    cell under [pos] relative to the goal depth. *)

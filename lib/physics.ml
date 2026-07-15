@@ -13,7 +13,6 @@ let lambda = 14. (* s^-1; tune 10-18 *)
 let speed_cap = 1400. (* px/s *)
 let deadzone = 0.4 (* px *)
 let hitbox_radius = 12.
-let spawn_grace = 1.2 (* seconds *)
 
 let chase = 1. -. exp (-.lambda *. tick_dt) (* constant: dt is fixed *)
 

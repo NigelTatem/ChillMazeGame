@@ -18,9 +18,10 @@ let same_maze (a : Maze.t) (b : Maze.t) =
        (fun (g1 : Maze.gate) (g2 : Maze.gate) ->
          g1.grect = g2.grect && g1.opener = g2.opener && g1.owner = g2.owner)
        a.gates b.gates
+  && a.flavor = b.flavor
   && Array.for_all2
        (fun (s1 : Maze.section) (s2 : Maze.section) ->
-         s1.spawn = s2.spawn && s1.goal = s2.goal && s1.grid = s2.grid)
+         s1.spawn = s2.spawn && s1.goal = s2.goal && s1.key = s2.key && s1.grid = s2.grid)
        a.sections b.sections
 
 let in_play_area (r : Maze.rect) =
@@ -61,6 +62,8 @@ let () =
         (fun (s : Maze.section) ->
           check "spawn clear" (not (Collision.hits_wall_at m s.spawn));
           check "goal clear" (not (Collision.hits_wall_at m s.goal));
+          check "key clear" (not (Collision.hits_wall_at m s.key));
+          check "key is not the goal" (s.key <> s.goal);
           check "solution path nonempty" (List.length s.path >= 2);
           check "goal depth positive" (s.goal_depth > 0))
         m.sections;
@@ -90,4 +93,10 @@ let () =
       in
       check "locked gate is deadly" (Collision.hits_gate_at m.gates none_open center))
     m.gates;
+  (* all three generator flavors occur across seeds *)
+  let seen = Hashtbl.create 3 in
+  for i = 0 to 29 do
+    Hashtbl.replace seen (Maze.generate ~seed:(Int64.of_int (i * 17)) ~n:1).Maze.flavor ()
+  done;
+  check "all 3 flavors occur across seeds" (Hashtbl.length seen = 3);
   print_endline "test_maze: all passed"
